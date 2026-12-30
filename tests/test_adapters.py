@@ -230,24 +230,30 @@ class AdapterCoreTests(unittest.TestCase):
             (py_dir / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
             self.assertEqual(detect_language(root, Path("py_pkg")), "python")
 
-            # Temporarily register a second mock language to verify tie detection
+            # Verify tie detection across registered languages (built-in python vs c)
+            mixed = root / "mixed"
+            mixed.mkdir()
+            (mixed / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (mixed / "b.c").write_text("void f(void) {}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Ambiguous language"):
+                detect_language(root, Path("mixed"))
+            (mixed / "c.c").write_text("void g(void) {}\n", encoding="utf-8")
+            self.assertEqual(detect_language(root, Path("mixed")), "c")
+
+            # Verify custom language registration works cleanly
             spec = AdapterSpec(
-                name="_test_mock_c",
-                extensions=(".c",),
+                name="_test_mock_rs",
+                extensions=(".rs",),
                 factory=lambda *a, **kw: MockSchedAdapter(),
             )
             register(spec)
             try:
-                mixed = root / "mixed"
-                mixed.mkdir()
-                (mixed / "a.py").write_text("x = 1\n", encoding="utf-8")
-                (mixed / "b.c").write_text("void f(void) {}\n", encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "Ambiguous language"):
-                    detect_language(root, Path("mixed"))
-                (mixed / "c.c").write_text("void g(void) {}\n", encoding="utf-8")
-                self.assertEqual(detect_language(root, Path("mixed")), "_test_mock_c")
+                rs_dir = root / "rs_crate"
+                rs_dir.mkdir()
+                (rs_dir / "lib.rs").write_text("fn main() {}\n", encoding="utf-8")
+                self.assertEqual(detect_language(root, Path("rs_crate")), "_test_mock_rs")
             finally:
-                _REGISTRY.pop("_test_mock_c", None)
+                _REGISTRY.pop("_test_mock_rs", None)
 
     def test_get_spec_rejects_unknown_language(self):
         with self.assertRaisesRegex(ValueError, "Unsupported language"):

@@ -42,7 +42,7 @@ def build_graph(source: Source, roots: list[str], depth: int | None) -> CallGrap
                         schedule(candidate, level + 1)
             if dispatch := site.get("dispatch"):
                 if dispatch["kind"] == "callback":
-                    key = (name, site["callee"])
+                    key = (name, dispatch.get("parameter", site["callee"]))
                     callbacks[key].append(dispatch)
                     for candidate in sorted(bindings[key]):
                         if candidate not in dispatch["candidates"]:

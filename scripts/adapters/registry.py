@@ -45,6 +45,29 @@ def _load_builtins() -> None:
         )
     )
 
+    def _c_factory(
+        root: Path,
+        scope: Path,
+        client: Client | None = None,
+        *,
+        planning: bool = True,
+        collect_dataflow: bool = False,
+    ) -> Adapter:
+        from extraction.c.facts import CSource
+
+        return CSource(root, scope, client, planning=planning)
+
+    register(
+        AdapterSpec(
+            name="c",
+            extensions=(".c", ".h"),
+            factory=_c_factory,
+            lsp_command=None,
+            lsp_encoding=None,
+            supports_dataflow=False,
+        )
+    )
+
 
 def list_languages() -> list[str]:
     _load_builtins()
