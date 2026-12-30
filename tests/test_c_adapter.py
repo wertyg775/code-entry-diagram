@@ -263,3 +263,69 @@ class CAdapterTests(unittest.TestCase):
         )
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("not supported for 'c'", bad.stderr)
+
+    def test_kernel_ifdef_variants_forward_decls_and_loop_macros(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "sched"
+            src.mkdir()
+            (src / "core.c").write_text(
+                dedent(
+                    """
+                    static void zap_callbacks(int x);
+
+                    static void zap_callbacks(int x) {
+                        (void)x;
+                    }
+
+                    static void inner_pick(void) {}
+
+                    #ifdef CONFIG_SCHED_CORE
+                    static void pick_next(void) {
+                        inner_pick();
+                    }
+                    #else
+                    static void pick_next(void) {
+                        inner_pick();
+                    }
+                    #endif
+
+                    void entry(void) {
+                        zap_callbacks(1);
+                        pick_next();
+                    }
+
+                    for_each_possible_cpu(i)
+                        sum += cpu_rq(i)->nr_switches;
+                    }
+                    bool after_macro(int cpu) {
+                        return cpu != 0;
+                    }
+                    """
+                ).strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            adapter = create_adapter(root, Path("sched"))
+            # Bogus loop-macro error recovery must not invent a fake cpu_rq definition
+            self.assertNotIn("core.cpu_rq", adapter.index.definitions)
+            # Forward declaration must not steal the clean name from the real definition
+            self.assertIn("core.zap_callbacks", adapter.index.definitions)
+            self.assertEqual(adapter.index.definitions["core.zap_callbacks"].kind, "function")
+
+            request = TraversalRequest(Mode.ENTRYPOINT, ("entry",), depth=3)
+            result = plan(adapter, request, adapter.discover(request.entrypoints))
+
+            self.assertEqual(result["expansions"], ["core.entry", "core.zap_callbacks"])
+            calls = {c["callee"]: c for c in result["bodies"]["core.entry"]["calls"]}
+            self.assertEqual(calls["zap_callbacks"]["target"], "core.zap_callbacks")
+            self.assertEqual(calls["pick_next"]["action"], "dispatch")
+            self.assertEqual(calls["pick_next"]["dispatch"]["kind"], "ifdef_variant")
+            self.assertEqual(len(calls["pick_next"]["dispatch"]["candidates"]), 2)
+            self.assertIn("core.inner_pick", result["conditional_expansions"])
+
+            guards = [
+                result["definitions"][name].get("guard")
+                for name in calls["pick_next"]["dispatch"]["candidates"]
+            ]
+            self.assertEqual(guards, ["CONFIG_SCHED_CORE", "!CONFIG_SCHED_CORE"])

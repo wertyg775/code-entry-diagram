@@ -206,6 +206,8 @@ class CSource:
         }
         if definition.static:
             result["static"] = True
+        if definition.guard:
+            result["guard"] = definition.guard
         return result
 
     def boundary(self, name: str) -> str | None:
@@ -344,13 +346,28 @@ class CSource:
             site["target"] = matches[0]
             site["resolution"] = "direct"
         elif len(matches) > 1:
-            site["candidates"] = matches
-            site["resolution"] = "ambiguous"
+            if self._are_ifdef_variants(matches):
+                guards = [self.index.definitions[name].guard or "unguarded" for name in matches]
+                site["resolution"] = "dynamic"
+                site["dispatch"] = {
+                    "kind": "ifdef_variant",
+                    "candidates": matches,
+                    "evidence": f"Conditional compilation variants ({', '.join(guards)})",
+                }
+            else:
+                site["candidates"] = matches
+                site["resolution"] = "ambiguous"
         elif symbol_name in _LIBC_FUNCTIONS:
             site["resolution"] = "external"
             site["boundary_group"] = "libc"
         else:
             site["resolution"] = "outside scope or macro"
+
+    def _are_ifdef_variants(self, candidates: list[str]) -> bool:
+        """True when multiple definitions are compile-time #ifdef variants in one file."""
+        files = {self.index.definitions[name].file for name in candidates}
+        has_guard = any(self.index.definitions[name].guard for name in candidates)
+        return len(files) == 1 and has_guard
 
     def _resolve_field_call(
         self,

@@ -192,6 +192,31 @@ def _extract_return_type(node: Node, source: bytes) -> str:
     return f"{base_type} {stars}".strip() if stars else base_type
 
 
+_INVALID_SIGNATURE_TOKENS = (";", "}", "->", "=")
+
+
+def _has_corrupted_signature(function_node: Node, source: bytes) -> bool:
+    """Reject error-recovered fragments (e.g. loop macros) misparsed as functions."""
+    body_node = function_node.child_by_field_name("body")
+    body_start = body_node.start_byte if body_node is not None else function_node.end_byte
+
+    for child in function_node.named_children:
+        if child.end_byte > body_start:
+            continue
+        if child.type == "ERROR":
+            fragment = node_text(child, source)
+            if any(token in fragment for token in _INVALID_SIGNATURE_TOKENS):
+                return True
+
+    return False
+
+
+def _format_guard_condition(guards: tuple[str, ...]) -> str | None:
+    if not guards:
+        return None
+    return " && ".join(guards)
+
+
 @dataclass
 class CDefinition:
     name: str
@@ -205,6 +230,7 @@ class CDefinition:
     inline: bool = False
     returns: str = "void"
     parameters: list[dict] | None = None
+    guard: str | None = None
     body_node: Node | None = None
     source_bytes: bytes = b""
 
@@ -237,6 +263,7 @@ class CSourceIndex:
         default_factory=lambda: defaultdict(lambda: defaultdict(list))
     )
     diagnostics: list[str] = field(default_factory=list)
+    _pending_prototypes: list[CDefinition] = field(default_factory=list)
     _parsed_trees: list[object] = field(default_factory=list)
 
     def _allocate_qualified_name(self, unit: str, short_name: str, line: int) -> str:
@@ -259,20 +286,49 @@ class CSourceIndex:
         self._parsed_trees.append(tree)
         self._walk_top_level(tree.root_node, source_bytes, relative_file, unit)
 
-    def _walk_top_level(self, node: Node, source: bytes, relative_file: str, unit: str) -> None:
+    def _walk_top_level(
+        self,
+        node: Node,
+        source: bytes,
+        relative_file: str,
+        unit: str,
+        guards: tuple[str, ...] = (),
+    ) -> None:
         for child in node.named_children:
-            if child.type in _TOP_LEVEL_CONTAINERS:
-                self._walk_top_level(child, source, relative_file, unit)
+            if child.type in {"preproc_ifdef", "preproc_if"}:
+                condition_node = child.child_by_field_name("name") or child.child_by_field_name(
+                    "condition"
+                )
+                condition_text = node_text(condition_node, source) or "cond"
+                if child.children and node_text(child.children[0], source) == "#ifndef":
+                    condition_text = f"!{condition_text}"
+                self._walk_top_level(
+                    child, source, relative_file, unit, (*guards, condition_text)
+                )
+            elif child.type == "preproc_else":
+                else_guards = (
+                    (*guards[:-1], guards[-1].lstrip("!"))
+                    if guards and guards[-1].startswith("!")
+                    else ((*guards[:-1], f"!{guards[-1]}") if guards else ("else",))
+                )
+                self._walk_top_level(child, source, relative_file, unit, else_guards)
+            elif child.type == "preproc_elif":
+                condition_node = child.child_by_field_name("condition")
+                condition_text = node_text(condition_node, source) or "elif"
+                elif_guards = (*guards[:-1], condition_text) if guards else (condition_text,)
+                self._walk_top_level(child, source, relative_file, unit, elif_guards)
+            elif child.type in _TOP_LEVEL_CONTAINERS:
+                self._walk_top_level(child, source, relative_file, unit, guards)
             elif child.type == "preproc_include":
                 self._record_include(child, source, relative_file)
             elif child.type == "type_definition":
                 self._record_typedef(child, source)
             elif child.type == "preproc_function_def":
-                self._record_macro(child, source, relative_file, unit)
+                self._record_macro(child, source, relative_file, unit, guards)
             elif child.type == "function_definition":
-                self._record_function(child, source, relative_file, unit)
+                self._record_function(child, source, relative_file, unit, guards)
             elif child.type == "declaration":
-                self._record_declaration(child, source, relative_file, unit)
+                self._record_declaration(child, source, relative_file, unit, guards)
 
     def _record_include(self, node: Node, source: bytes, relative_file: str) -> None:
         path_node = node.child_by_field_name("path")
@@ -300,7 +356,14 @@ class CSourceIndex:
             alias_name = node_text(declarator, source)
             self.typedefs[alias_name] = node_text(struct_name_node, source)
 
-    def _record_macro(self, node: Node, source: bytes, relative_file: str, unit: str) -> None:
+    def _record_macro(
+        self,
+        node: Node,
+        source: bytes,
+        relative_file: str,
+        unit: str,
+        guards: tuple[str, ...] = (),
+    ) -> None:
         name_node = node.child_by_field_name("name")
         short_name = node_text(name_node, source)
         if not short_name:
@@ -333,14 +396,23 @@ class CSourceIndex:
             end_line=end_line,
             returns="macro",
             parameters=macro_params,
+            guard=_format_guard_condition(guards),
             source_bytes=source,
         )
         self.definitions[qualified_name] = definition
         self.macros[short_name].append(qualified_name)
 
     def _record_function(
-        self, node: Node, source: bytes, relative_file: str, unit: str
+        self,
+        node: Node,
+        source: bytes,
+        relative_file: str,
+        unit: str,
+        guards: tuple[str, ...] = (),
     ) -> None:
+        if _has_corrupted_signature(node, source):
+            return
+
         declarator = node.child_by_field_name("declarator")
         short_name, params_node = _extract_function_name_and_params(declarator, source)
         if not short_name:
@@ -364,6 +436,7 @@ class CSourceIndex:
             inline=is_inline,
             returns=_extract_return_type(node, source),
             parameters=_parse_parameters(params_node, source, self.typedefs),
+            guard=_format_guard_condition(guards),
             body_node=node.child_by_field_name("body"),
             source_bytes=source,
         )
@@ -376,7 +449,12 @@ class CSourceIndex:
             self.global_defs[short_name].append(qualified_name)
 
     def _record_declaration(
-        self, node: Node, source: bytes, relative_file: str, unit: str
+        self,
+        node: Node,
+        source: bytes,
+        relative_file: str,
+        unit: str,
+        guards: tuple[str, ...] = (),
     ) -> None:
         type_node = node.child_by_field_name("type")
         struct_type = extract_struct_type(type_node, source, self.typedefs)
@@ -398,7 +476,7 @@ class CSourceIndex:
                         value_node, source, relative_file, effective_type
                     )
             elif child.type in {"function_declarator", "pointer_declarator"}:
-                self._record_prototype(node, child, source, relative_file, unit)
+                self._record_prototype(node, child, source, relative_file, unit, guards)
 
     def _record_prototype(
         self,
@@ -407,6 +485,7 @@ class CSourceIndex:
         source: bytes,
         relative_file: str,
         unit: str,
+        guards: tuple[str, ...] = (),
     ) -> None:
         short_name, params_node = _extract_function_name_and_params(declarator, source)
         if not short_name:
@@ -414,10 +493,9 @@ class CSourceIndex:
 
         line = declaration_node.start_point.row + 1
         end_line = declaration_node.end_point.row + 1
-        qualified_name = self._allocate_qualified_name(unit, short_name, line)
 
-        definition = CDefinition(
-            name=qualified_name,
+        prototype = CDefinition(
+            name=f"{unit}.{short_name}",
             short_name=short_name,
             kind="declaration",
             file=relative_file,
@@ -428,10 +506,25 @@ class CSourceIndex:
             inline=_has_storage_specifier(declaration_node, source, "inline"),
             returns=_extract_return_type(declaration_node, source),
             parameters=_parse_parameters(params_node, source, self.typedefs),
+            guard=_format_guard_condition(guards),
             source_bytes=source,
         )
-        self.definitions[qualified_name] = definition
-        self.declarations[short_name].append(qualified_name)
+        self._pending_prototypes.append(prototype)
+
+    def finalize_prototypes(self) -> None:
+        """Promote forward declarations that have no concrete function body in their unit."""
+        for prototype in self._pending_prototypes:
+            if self.file_defs.get(prototype.file, {}).get(prototype.short_name):
+                continue
+
+            qualified_name = self._allocate_qualified_name(
+                prototype.unit, prototype.short_name, prototype.line
+            )
+            prototype.name = qualified_name
+            self.definitions[qualified_name] = prototype
+            self.declarations[prototype.short_name].append(qualified_name)
+
+        self._pending_prototypes.clear()
 
     def _record_ops_initializer(
         self,
@@ -516,6 +609,12 @@ class CSourceIndex:
 
         return []
 
+    def _format_candidate(self, name: str) -> str:
+        definition = self.definitions[name]
+        if definition.guard:
+            return f"{name} ({definition.source}, #ifdef {definition.guard})"
+        return f"{name} ({definition.source})"
+
     def entrypoint(self, query: str) -> str:
         if query in self.definitions:
             return query
@@ -530,7 +629,8 @@ class CSourceIndex:
         if len(function_matches) == 1:
             return function_matches[0]
         if len(function_matches) > 1:
-            raise ValueError(f"Ambiguous entrypoint {query}: {', '.join(function_matches)}")
+            formatted = ", ".join(self._format_candidate(name) for name in function_matches)
+            raise ValueError(f"Ambiguous entrypoint {query}: {formatted}")
 
         any_matches = sorted(
             name
@@ -540,7 +640,8 @@ class CSourceIndex:
         if len(any_matches) == 1:
             return any_matches[0]
         if any_matches:
-            raise ValueError(f"Ambiguous entrypoint {query}: {', '.join(any_matches)}")
+            formatted = ", ".join(self._format_candidate(name) for name in any_matches)
+            raise ValueError(f"Ambiguous entrypoint {query}: {formatted}")
 
         raise ValueError(f"Unknown entrypoint {query}")
 
@@ -580,5 +681,6 @@ def build_c_index(root: Path, scope: Path) -> CSourceIndex:
                 if file_path.suffix.lower() in {".c", ".h"} and not file_path.is_symlink():
                     index.add_file(file_path, root, base_dir, parser)
 
+    index.finalize_prototypes()
     index.finalize_ops_tables()
     return index
