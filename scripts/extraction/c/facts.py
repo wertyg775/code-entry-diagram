@@ -2,11 +2,11 @@ from pathlib import Path
 
 from extraction.c.index import (
     CDefinition,
-    _extract_struct_type,
-    _is_fn_ptr_declarator,
-    _param_name,
-    _text,
     build_c_index,
+    extract_declarator_name,
+    extract_struct_type,
+    is_function_pointer_declarator,
+    node_text,
 )
 from resolution.client import Client
 from tree_sitter import Node
@@ -60,12 +60,15 @@ _LIBC_FUNCTIONS = {
 }
 
 
-def _unwrap_callee(node: Node) -> Node:
-    current = node
+def _unwrap_callee_node(callee_node: Node) -> Node:
+    """Strip parentheses and dereferences such as (*callback) to find the core callee."""
+    current = callee_node
+
     while True:
         if current.type == "parenthesized_expression" and current.named_children:
             current = current.named_children[0]
             continue
+
         if (
             current.type == "pointer_expression"
             and current.children
@@ -74,52 +77,59 @@ def _unwrap_callee(node: Node) -> Node:
         ):
             current = current.named_children[0]
             continue
+
         return current
 
 
-def _collect_local_types(
+def _collect_local_bindings(
     body_node: Node | None, source: bytes, typedefs: dict[str, str]
 ) -> tuple[dict[str, str], set[str]]:
-    """Collect simple local struct variable types and local function pointers."""
+    """Collect local struct variable types and local function-pointer variable names."""
     struct_vars: dict[str, str] = {}
-    fn_ptr_vars: set[str] = set()
+    local_fn_pointers: set[str] = set()
     if body_node is None:
-        return struct_vars, fn_ptr_vars
+        return struct_vars, local_fn_pointers
 
-    stack = [body_node]
-    while stack:
-        node = stack.pop()
-        if node.type == "declaration":
-            type_node = node.child_by_field_name("type")
-            struct_type = _extract_struct_type(type_node, source, typedefs)
-            for child in node.named_children:
-                declarator = (
-                    child.child_by_field_name("declarator")
-                    if child.type == "init_declarator"
-                    else child
-                )
-                if declarator is None:
-                    continue
-                if _is_fn_ptr_declarator(declarator):
-                    if var := _param_name(declarator, source):
-                        fn_ptr_vars.add(var)
-                elif struct_type and (var := _param_name(declarator, source)):
-                    struct_vars[var] = struct_type
-        else:
-            stack.extend(reversed(node.named_children))
-    return struct_vars, fn_ptr_vars
+    pending = [body_node]
+    while pending:
+        node = pending.pop()
+        if node.type != "declaration":
+            pending.extend(reversed(node.named_children))
+            continue
+
+        type_node = node.child_by_field_name("type")
+        struct_type = extract_struct_type(type_node, source, typedefs)
+
+        for child in node.named_children:
+            declarator = (
+                child.child_by_field_name("declarator")
+                if child.type == "init_declarator"
+                else child
+            )
+            if declarator is None:
+                continue
+
+            if is_function_pointer_declarator(declarator):
+                if variable_name := extract_declarator_name(declarator, source):
+                    local_fn_pointers.add(variable_name)
+            elif struct_type and (variable_name := extract_declarator_name(declarator, source)):
+                struct_vars[variable_name] = struct_type
+
+    return struct_vars, local_fn_pointers
 
 
-def _collect_calls(body_node: Node | None) -> list[Node]:
+def _collect_call_nodes(body_node: Node | None) -> list[Node]:
+    if body_node is None:
+        return []
+
     calls: list[Node] = []
-    if body_node is None:
-        return calls
-    stack = [body_node]
-    while stack:
-        node = stack.pop()
+    pending = [body_node]
+    while pending:
+        node = pending.pop()
         if node.type == "call_expression":
             calls.append(node)
-        stack.extend(reversed(node.named_children))
+        pending.extend(reversed(node.named_children))
+
     return calls
 
 
@@ -152,51 +162,59 @@ class CSource:
 
         if entrypoints:
             for query in entrypoints:
-                name = self.index.entrypoint(query)
-                defn = self.index.definitions[name]
-                register(name, f"explicit: {query}", defn.source)
+                symbol = self.index.entrypoint(query)
+                definition = self.index.definitions[symbol]
+                register(symbol, f"explicit: {query}", definition.source)
             return list(roots.values())
 
-        # Prefer main if present in scope; otherwise expose non-static .c definitions.
-        for name, defn in self.index.definitions.items():
-            if defn.kind == "function" and defn.short_name == "main" and not defn.static:
-                register(name, "C main entrypoint", defn.source)
+        for symbol, definition in self.index.definitions.items():
+            if (
+                definition.kind == "function"
+                and definition.short_name == "main"
+                and not definition.static
+            ):
+                register(symbol, "C main entrypoint", definition.source)
         if roots:
             return list(roots.values())
 
-        for name, defn in self.index.definitions.items():
-            if defn.kind == "function" and not defn.static and defn.file.endswith(".c"):
-                register(name, "non-static C function", defn.source)
+        for symbol, definition in self.index.definitions.items():
+            if (
+                definition.kind == "function"
+                and not definition.static
+                and definition.file.endswith(".c")
+            ):
+                register(symbol, "non-static C function", definition.source)
 
         if not roots:
-            for name, defn in self.index.definitions.items():
-                if defn.kind == "function":
-                    register(name, "in-scope C function", defn.source)
+            for symbol, definition in self.index.definitions.items():
+                if definition.kind == "function":
+                    register(symbol, "in-scope C function", definition.source)
 
         if not roots:
             raise ValueError("No C function roots found. Specify --entrypoint explicitly.")
+
         return list(roots.values())
 
     def signature(self, name: str) -> dict:
-        defn = self.index.definitions[name]
+        definition = self.index.definitions[name]
         result = {
-            "kind": defn.kind,
-            "source": defn.source,
-            "parameters": defn.parameters,
-            "returns": defn.returns,
-            "lines": defn.lines,
+            "kind": definition.kind,
+            "source": definition.source,
+            "parameters": definition.parameters,
+            "returns": definition.returns,
+            "lines": definition.lines,
         }
-        if defn.static:
+        if definition.static:
             result["static"] = True
         return result
 
     def boundary(self, name: str) -> str | None:
-        defn = self.index.definitions[name]
-        if defn.kind == "declaration":
+        definition = self.index.definitions[name]
+        if definition.kind == "declaration":
             return "declaration without implementation"
-        if defn.kind == "macro":
+        if definition.kind == "macro":
             return "function-like macro"
-        if defn.body_node is None:
+        if definition.body_node is None:
             return "declaration without implementation"
         return None
 
@@ -212,149 +230,207 @@ class CSource:
         return False
 
     def _resolve_ops_dispatch(
-        self, receiver_text: str, field_name: str, struct_vars: dict[str, str]
+        self, receiver_name: str, field_name: str, struct_vars: dict[str, str]
     ) -> dict:
-        struct_type = struct_vars.get(receiver_text)
+        struct_type = struct_vars.get(receiver_name)
         candidates: list[str] = []
         evidence = f"Indirect call through .{field_name}"
 
         if struct_type and (struct_type, field_name) in self.index.ops_by_type_field:
-            merged = set(self.index.ops_by_type_field[(struct_type, field_name)])
-            merged.update(self.index.ops_by_field.get(field_name, {}).get("macro", ()))
-            candidates = sorted(merged)
+            matched = set(self.index.ops_by_type_field[(struct_type, field_name)])
+            matched.update(self.index.ops_by_field.get(field_name, {}).get("macro", ()))
+            candidates = sorted(matched)
             evidence = f"struct {struct_type}.{field_name}"
         elif field_name in self.index.ops_by_field:
             by_struct = self.index.ops_by_field[field_name]
-            merged = sorted({target for targets in by_struct.values() for target in targets})
-            candidates = merged
-            types = ", ".join(sorted(by_struct))
-            evidence = f"ops table .{field_name} ({types})"
+            candidates = sorted(
+                {target for targets in by_struct.values() for target in targets}
+            )
+            struct_names = ", ".join(sorted(by_struct))
+            evidence = f"ops table .{field_name} ({struct_names})"
 
         return {"kind": "ops_table", "candidates": candidates, "evidence": evidence}
 
-    def _callback_bindings(
+    def _extract_callback_bindings(
         self,
-        defn: CDefinition,
+        caller: CDefinition,
         call_node: Node,
         target_name: str,
         fn_ptr_params: set[str],
     ) -> dict[str, str]:
-        target_def = self.index.definitions.get(target_name)
-        if not target_def or not target_def.parameters:
+        target_definition = self.index.definitions.get(target_name)
+        if not target_definition or not target_definition.parameters:
             return {}
-        args_node = call_node.child_by_field_name("arguments")
-        if args_node is None:
+
+        arguments_node = call_node.child_by_field_name("arguments")
+        if arguments_node is None:
             return {}
-        arg_nodes = list(args_node.named_children)
+
         bindings: dict[str, str] = {}
-        for param, arg in zip(target_def.parameters, arg_nodes):
-            if not param.get("fn_ptr") or not param.get("name"):
+        for parameter, argument in zip(
+            target_definition.parameters, arguments_node.named_children
+        ):
+            if not parameter.get("fn_ptr") or not parameter.get("name"):
                 continue
-            ident_node = arg
-            if arg.type == "pointer_expression" and arg.named_children:
-                ident_node = arg.named_children[0]
-            if ident_node.type != "identifier":
+
+            identifier_node = argument
+            if argument.type == "pointer_expression" and argument.named_children:
+                identifier_node = argument.named_children[0]
+            if identifier_node.type != "identifier":
                 continue
-            ident = _text(ident_node, defn.source_bytes)
-            if ident in fn_ptr_params:
+
+            symbol_name = node_text(identifier_node, caller.source_bytes)
+            if symbol_name in fn_ptr_params:
                 continue
-            resolved = self.index.resolve_symbol_in_file(defn.file, ident)
-            if len(resolved) == 1 and self.index.definitions[resolved[0]].kind == "function":
-                bindings[param["name"]] = resolved[0]
+
+            matches = self.index.resolve_symbol_in_file(caller.file, symbol_name)
+            if len(matches) == 1 and self.index.definitions[matches[0]].kind == "function":
+                bindings[parameter["name"]] = matches[0]
+
         return bindings
 
-    def body(self, name: str) -> dict:
-        defn = self.index.definitions[name]
-        source = defn.source_bytes
-        struct_vars, local_fn_ptrs = _collect_local_types(
-            defn.body_node, source, self.index.typedefs
+    def _collect_scope_bindings(
+        self, definition: CDefinition
+    ) -> tuple[dict[str, str], set[str], set[str]]:
+        struct_vars, local_fn_pointers = _collect_local_bindings(
+            definition.body_node, definition.source_bytes, self.index.typedefs
         )
+
         fn_ptr_params: set[str] = set()
-        for param in defn.parameters or []:
-            pname = param.get("name")
-            if not pname:
+        for parameter in definition.parameters or []:
+            param_name = parameter.get("name")
+            if not param_name:
                 continue
-            if param.get("fn_ptr"):
-                fn_ptr_params.add(pname)
-            elif struct_type := param.get("struct_type"):
-                struct_vars.setdefault(pname, struct_type)
+            if parameter.get("fn_ptr"):
+                fn_ptr_params.add(param_name)
+            elif struct_type := parameter.get("struct_type"):
+                struct_vars.setdefault(param_name, struct_type)
+
+        return struct_vars, local_fn_pointers, fn_ptr_params
+
+    def _resolve_identifier_call(
+        self,
+        site: dict,
+        definition: CDefinition,
+        symbol_name: str,
+        fn_ptr_params: set[str],
+        local_fn_pointers: set[str],
+    ) -> None:
+        if symbol_name in fn_ptr_params:
+            site["resolution"] = "dynamic"
+            site["dispatch"] = {
+                "kind": "callback",
+                "parameter": symbol_name,
+                "candidates": [],
+                "evidence": f"Invocation of function-pointer parameter {symbol_name}",
+            }
+            return
+
+        if symbol_name in local_fn_pointers:
+            site["resolution"] = "dynamic"
+            site["dispatch"] = {
+                "kind": "fn_pointer",
+                "candidates": [],
+                "evidence": f"Invocation of local function pointer {symbol_name}",
+            }
+            return
+
+        if symbol_name in _BUILTINS or symbol_name.startswith("__builtin_"):
+            site["resolution"] = "builtin"
+            return
+
+        matches = self.index.resolve_symbol_in_file(definition.file, symbol_name)
+        if len(matches) == 1:
+            site["target"] = matches[0]
+            site["resolution"] = "direct"
+        elif len(matches) > 1:
+            site["candidates"] = matches
+            site["resolution"] = "ambiguous"
+        elif symbol_name in _LIBC_FUNCTIONS:
+            site["resolution"] = "external"
+            site["boundary_group"] = "libc"
+        else:
+            site["resolution"] = "outside scope or macro"
+
+    def _resolve_field_call(
+        self,
+        site: dict,
+        field_expression: Node,
+        source: bytes,
+        struct_vars: dict[str, str],
+    ) -> None:
+        field_node = field_expression.child_by_field_name("field")
+        receiver_node = field_expression.child_by_field_name("argument")
+        field_name = node_text(field_node, source)
+        receiver_name = node_text(receiver_node, source)
+
+        site["resolution"] = "dynamic"
+        if field_name:
+            site["dispatch"] = self._resolve_ops_dispatch(
+                receiver_name, field_name, struct_vars
+            )
+
+    def _analyze_call_site(
+        self,
+        definition: CDefinition,
+        call_node: Node,
+        struct_vars: dict[str, str],
+        local_fn_pointers: set[str],
+        fn_ptr_params: set[str],
+    ) -> dict | None:
+        source = definition.source_bytes
+        callee_node = call_node.child_by_field_name("function")
+        if callee_node is None:
+            return None
+
+        arguments_node = call_node.child_by_field_name("arguments")
+        argument_texts = (
+            [node_text(arg, source) for arg in arguments_node.named_children]
+            if arguments_node is not None
+            else []
+        )
+
+        site: dict = {
+            "source": f"{definition.file}:{call_node.start_point.row + 1}",
+            "callee": node_text(callee_node, source),
+            "target": None,
+            "resolution": "unresolved",
+            "arguments": argument_texts,
+        }
+
+        target_node = _unwrap_callee_node(callee_node)
+        if target_node.type == "identifier":
+            self._resolve_identifier_call(
+                site,
+                definition,
+                node_text(target_node, source),
+                fn_ptr_params,
+                local_fn_pointers,
+            )
+        elif target_node.type == "field_expression":
+            self._resolve_field_call(site, target_node, source, struct_vars)
+        else:
+            site["resolution"] = "dynamic"
+
+        if site["target"]:
+            callbacks = self._extract_callback_bindings(
+                definition, call_node, site["target"], fn_ptr_params
+            )
+            if callbacks:
+                site["callback_bindings"] = callbacks
+
+        return site
+
+    def body(self, name: str) -> dict:
+        definition = self.index.definitions[name]
+        struct_vars, local_fn_pointers, fn_ptr_params = self._collect_scope_bindings(definition)
 
         sites: list[dict] = []
-        for call_node in _collect_calls(defn.body_node):
-            func_node = call_node.child_by_field_name("function")
-            if func_node is None:
-                continue
-            callee_expr = _text(func_node, source)
-            unwrapped = _unwrap_callee(func_node)
-            call_line = call_node.start_point.row + 1
-            args_node = call_node.child_by_field_name("arguments")
-            arg_texts = (
-                [_text(arg, source) for arg in args_node.named_children]
-                if args_node is not None
-                else []
+        for call_node in _collect_call_nodes(definition.body_node):
+            site = self._analyze_call_site(
+                definition, call_node, struct_vars, local_fn_pointers, fn_ptr_params
             )
-            site: dict = {
-                "source": f"{defn.file}:{call_line}",
-                "callee": callee_expr,
-                "target": None,
-                "resolution": "unresolved",
-                "arguments": arg_texts,
-            }
-
-            if unwrapped.type == "identifier":
-                ident = _text(unwrapped, source)
-                if ident in fn_ptr_params:
-                    site["resolution"] = "dynamic"
-                    site["dispatch"] = {
-                        "kind": "callback",
-                        "parameter": ident,
-                        "candidates": [],
-                        "evidence": f"Invocation of function-pointer parameter {ident}",
-                    }
-                elif ident in local_fn_ptrs:
-                    site["resolution"] = "dynamic"
-                    site["dispatch"] = {
-                        "kind": "fn_pointer",
-                        "candidates": [],
-                        "evidence": f"Invocation of local function pointer {ident}",
-                    }
-                elif ident in _BUILTINS or ident.startswith("__builtin_"):
-                    site["resolution"] = "builtin"
-                else:
-                    matches = self.index.resolve_symbol_in_file(defn.file, ident)
-                    if len(matches) == 1:
-                        site["target"] = matches[0]
-                        site["resolution"] = "direct"
-                    elif len(matches) > 1:
-                        site["candidates"] = matches
-                        site["resolution"] = "ambiguous"
-                    elif ident in _LIBC_FUNCTIONS:
-                        site["resolution"] = "external"
-                        site["boundary_group"] = "libc"
-                    else:
-                        site["resolution"] = "outside scope or macro"
-
-            elif unwrapped.type == "field_expression":
-                field_node = unwrapped.child_by_field_name("field")
-                arg_node = unwrapped.child_by_field_name("argument")
-                field_name = _text(field_node, source)
-                receiver_text = _text(arg_node, source)
-                if field_name:
-                    site["resolution"] = "dynamic"
-                    site["dispatch"] = self._resolve_ops_dispatch(
-                        receiver_text, field_name, struct_vars
-                    )
-                else:
-                    site["resolution"] = "dynamic"
-            else:
-                site["resolution"] = "dynamic"
-
-            if site["target"]:
-                callbacks = self._callback_bindings(
-                    defn, call_node, site["target"], fn_ptr_params
-                )
-                if callbacks:
-                    site["callback_bindings"] = callbacks
-            sites.append(site)
+            if site is not None:
+                sites.append(site)
 
         return {"calls": sites}

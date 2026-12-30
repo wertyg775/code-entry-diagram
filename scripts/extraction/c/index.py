@@ -13,7 +13,7 @@ except ImportError as error:
     ) from error
 
 _IGNORED_DIRS = {"__pycache__", "venv", "node_modules", "target", "build", "dist"}
-_CONTAINER_NODES = {
+_TOP_LEVEL_CONTAINERS = {
     "translation_unit",
     "preproc_ifdef",
     "preproc_if",
@@ -21,26 +21,37 @@ _CONTAINER_NODES = {
     "preproc_elif",
     "linkage_specification",
 }
+_DECLARATOR_NODE_TYPES = {
+    "identifier",
+    "pointer_declarator",
+    "parenthesized_declarator",
+    "array_declarator",
+    "function_declarator",
+}
 _C_LANGUAGE = Language(tree_sitter_c.language())
 
 
-def _text(node: Node | None, source: bytes) -> str:
+def node_text(node: Node | None, source: bytes) -> str:
     if node is None:
         return ""
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace").strip()
 
 
-def _unit_name(path: Path, scope: Path) -> str:
-    rel = path.relative_to(scope)
-    parts = list(rel.parts)
-    stem = Path(parts[-1]).stem
-    suffix = Path(parts[-1]).suffix.lower()
+def _translation_unit_name(file_path: Path, scope: Path) -> str:
+    relative_path = file_path.relative_to(scope)
+    parts = list(relative_path.parts)
+    filename = Path(parts[-1])
+
+    stem = filename.stem
+    suffix = filename.suffix.lower()
     parts[-1] = f"{stem}_h" if suffix == ".h" else stem
     return ".".join(parts)
 
 
-def _find_inner_func(node: Node) -> tuple[Node | None, Node | None]:
+def _find_function_declarator(node: Node) -> tuple[Node | None, Node | None]:
+    """Walk nested pointer/parenthesized declarators to find (name_node, parameter_list)."""
     current: Node | None = node
+
     while current is not None:
         if current.type == "function_declarator":
             inner = current.child_by_field_name("declarator")
@@ -48,121 +59,137 @@ def _find_inner_func(node: Node) -> tuple[Node | None, Node | None]:
                 return inner, current.child_by_field_name("parameters")
             current = inner
             continue
+
         if current.type in {"pointer_declarator", "parenthesized_declarator"}:
             current = current.child_by_field_name("declarator") or next(
-                (c for c in current.named_children if "declarator" in c.type), None
+                (child for child in current.named_children if "declarator" in child.type),
+                None,
             )
             continue
+
         break
+
     return None, None
 
 
-def _func_name_and_params(
+def _extract_function_name_and_params(
     declarator: Node | None, source: bytes
 ) -> tuple[str | None, Node | None]:
     if declarator is None:
         return None, None
-    name_node, params = _find_inner_func(declarator)
-    if name_node is not None:
-        return _text(name_node, source), params
-    return None, None
+
+    name_node, parameters_node = _find_function_declarator(declarator)
+    if name_node is None:
+        return None, None
+
+    return node_text(name_node, source), parameters_node
 
 
-def _is_fn_ptr_declarator(node: Node | None) -> bool:
+def is_function_pointer_declarator(node: Node | None) -> bool:
     if node is None:
         return False
+
     if node.type == "function_declarator":
         inner = node.child_by_field_name("declarator")
         if inner is not None and inner.type == "parenthesized_declarator":
             return True
-    return any(_is_fn_ptr_declarator(child) for child in node.named_children)
+
+    return any(is_function_pointer_declarator(child) for child in node.named_children)
 
 
-def _param_name(node: Node | None, source: bytes) -> str | None:
+def extract_declarator_name(node: Node | None, source: bytes) -> str | None:
     if node is None:
         return None
+
     if node.type == "identifier":
-        return _text(node, source)
+        return node_text(node, source)
+
     if node.type == "function_declarator":
-        return _param_name(node.child_by_field_name("declarator"), source)
+        return extract_declarator_name(node.child_by_field_name("declarator"), source)
+
     for child in node.named_children:
-        if child.type in {
-            "identifier",
-            "pointer_declarator",
-            "parenthesized_declarator",
-            "array_declarator",
-            "function_declarator",
-        }:
-            found = _param_name(child, source)
+        if child.type in _DECLARATOR_NODE_TYPES:
+            found = extract_declarator_name(child, source)
             if found:
                 return found
+
     return None
 
 
-def _extract_struct_type(
+def extract_struct_type(
     node: Node | None, source: bytes, typedefs: dict[str, str]
 ) -> str | None:
     if node is None:
         return None
+
     if node.type == "struct_specifier":
         name_node = node.child_by_field_name("name")
-        return _text(name_node, source) if name_node else None
+        return node_text(name_node, source) if name_node else None
+
     if node.type == "type_identifier":
-        name = _text(node, source)
-        return typedefs.get(name, name)
+        type_name = node_text(node, source)
+        return typedefs.get(type_name, type_name)
+
     return None
 
 
 def _parse_parameters(
-    params_node: Node | None, source: bytes, typedefs: dict[str, str]
+    parameters_node: Node | None, source: bytes, typedefs: dict[str, str]
 ) -> list[dict]:
-    if params_node is None:
+    if parameters_node is None:
         return []
-    result: list[dict] = []
-    for child in params_node.named_children:
+
+    parsed: list[dict] = []
+    for child in parameters_node.named_children:
         if child.type == "variadic_parameter":
-            result.append({"name": "...", "type": "...", "kind": "variadic"})
+            parsed.append({"name": "...", "type": "...", "kind": "variadic"})
             continue
+
         if child.type != "parameter_declaration":
             continue
-        raw = _text(child, source)
-        if raw == "void":
+
+        raw_parameter = node_text(child, source)
+        if raw_parameter == "void":
             continue
+
         declarator = child.child_by_field_name("declarator")
         type_node = child.child_by_field_name("type")
-        name = _param_name(declarator, source) or ""
-        is_fn_ptr = _is_fn_ptr_declarator(declarator)
-        item: dict = {
-            "name": name,
-            "type": _text(type_node, source) or "unresolved",
+        param_name = extract_declarator_name(declarator, source) or ""
+
+        entry: dict = {
+            "name": param_name,
+            "type": node_text(type_node, source) or "unresolved",
             "kind": "positional",
         }
-        if is_fn_ptr:
-            item["fn_ptr"] = True
-            item["type"] = raw
-        elif struct_type := _extract_struct_type(type_node, source, typedefs):
-            item["struct_type"] = struct_type
-        result.append(item)
-    return result
+        if is_function_pointer_declarator(declarator):
+            entry["fn_ptr"] = True
+            entry["type"] = raw_parameter
+        elif struct_type := extract_struct_type(type_node, source, typedefs):
+            entry["struct_type"] = struct_type
+
+        parsed.append(entry)
+
+    return parsed
 
 
-def _has_storage(node: Node, source: bytes, keyword: str) -> bool:
+def _has_storage_specifier(node: Node, source: bytes, keyword: str) -> bool:
     return any(
-        child.type == "storage_class_specifier" and _text(child, source) == keyword
+        child.type == "storage_class_specifier" and node_text(child, source) == keyword
         for child in node.children
     )
 
 
-def _return_type(node: Node, source: bytes) -> str:
+def _extract_return_type(node: Node, source: bytes) -> str:
     type_node = node.child_by_field_name("type")
-    base = _text(type_node, source) or "int"
-    declarator = node.child_by_field_name("declarator")
+    base_type = node_text(type_node, source) or "int"
+
     stars = ""
-    current = declarator
+    current = node.child_by_field_name("declarator")
     while current is not None and current.type == "pointer_declarator":
         stars += "*"
         current = current.child_by_field_name("declarator")
-    return f"{base} {stars}".strip() if stars else base
+
+    return f"{base_type} {stars}".strip() if stars else base_type
 
 
 @dataclass
@@ -210,255 +237,324 @@ class CSourceIndex:
         default_factory=lambda: defaultdict(lambda: defaultdict(list))
     )
     diagnostics: list[str] = field(default_factory=list)
-    _trees: list[object] = field(default_factory=list)
+    _parsed_trees: list[object] = field(default_factory=list)
 
-    def _register_name(self, unit: str, short_name: str, line: int) -> str:
+    def _allocate_qualified_name(self, unit: str, short_name: str, line: int) -> str:
         candidate = f"{unit}.{short_name}"
         if candidate not in self.definitions:
             return candidate
         return f"{unit}.{short_name}__L{line}"
 
-    def add_file(self, path: Path, root: Path, scope: Path, parser: Parser) -> None:
-        rel_file = path.relative_to(root).as_posix()
-        unit = _unit_name(path, scope)
+    def add_file(self, file_path: Path, root: Path, scope: Path, parser: Parser) -> None:
+        relative_file = file_path.relative_to(root).as_posix()
+        unit = _translation_unit_name(file_path, scope)
+
         try:
-            data = path.read_bytes()
+            source_bytes = file_path.read_bytes()
         except OSError as error:
-            self.diagnostics.append(f"{rel_file}: {error}")
+            self.diagnostics.append(f"{relative_file}: {error}")
             return
 
-        tree = parser.parse(data)
-        self._trees.append(tree)
-        self._walk_top_level(tree.root_node, data, rel_file, unit)
+        tree = parser.parse(source_bytes)
+        self._parsed_trees.append(tree)
+        self._walk_top_level(tree.root_node, source_bytes, relative_file, unit)
 
-    def _walk_top_level(self, node: Node, source: bytes, file: str, unit: str) -> None:
+    def _walk_top_level(self, node: Node, source: bytes, relative_file: str, unit: str) -> None:
         for child in node.named_children:
-            if child.type in _CONTAINER_NODES:
-                self._walk_top_level(child, source, file, unit)
+            if child.type in _TOP_LEVEL_CONTAINERS:
+                self._walk_top_level(child, source, relative_file, unit)
             elif child.type == "preproc_include":
-                path_node = child.child_by_field_name("path")
-                if path_node is not None:
-                    raw = _text(path_node, source).strip('<>"')
-                    if raw:
-                        self.includes[file].append(raw)
+                self._record_include(child, source, relative_file)
             elif child.type == "type_definition":
                 self._record_typedef(child, source)
             elif child.type == "preproc_function_def":
-                self._record_macro(child, source, file, unit)
+                self._record_macro(child, source, relative_file, unit)
             elif child.type == "function_definition":
-                self._record_function(child, source, file, unit)
+                self._record_function(child, source, relative_file, unit)
             elif child.type == "declaration":
-                self._record_declaration(child, source, file, unit)
+                self._record_declaration(child, source, relative_file, unit)
+
+    def _record_include(self, node: Node, source: bytes, relative_file: str) -> None:
+        path_node = node.child_by_field_name("path")
+        if path_node is None:
+            return
+
+        include_path = node_text(path_node, source).strip('<>"')
+        if include_path:
+            self.includes[relative_file].append(include_path)
 
     def _record_typedef(self, node: Node, source: bytes) -> None:
         type_node = node.child_by_field_name("type")
         declarator = node.child_by_field_name("declarator")
-        if type_node is not None and type_node.type == "struct_specifier" and declarator:
-            struct_name_node = type_node.child_by_field_name("name")
-            if struct_name_node is not None and declarator.type == "type_identifier":
-                self.typedefs[_text(declarator, source)] = _text(struct_name_node, source)
 
-    def _record_macro(self, node: Node, source: bytes, file: str, unit: str) -> None:
+        if (
+            type_node is None
+            or type_node.type != "struct_specifier"
+            or declarator is None
+            or declarator.type != "type_identifier"
+        ):
+            return
+
+        struct_name_node = type_node.child_by_field_name("name")
+        if struct_name_node is not None:
+            alias_name = node_text(declarator, source)
+            self.typedefs[alias_name] = node_text(struct_name_node, source)
+
+    def _record_macro(self, node: Node, source: bytes, relative_file: str, unit: str) -> None:
         name_node = node.child_by_field_name("name")
-        if name_node is None:
+        short_name = node_text(name_node, source)
+        if not short_name:
             return
-        short = _text(name_node, source)
-        if not short:
-            return
+
         line = node.start_point.row + 1
         end_line = node.end_point.row + 1
         params_node = node.child_by_field_name("parameters")
-        params = (
+        macro_params = (
             [
-                {"name": _text(p, source), "type": "macro_arg", "kind": "positional"}
-                for p in params_node.named_children
+                {
+                    "name": node_text(param, source),
+                    "type": "macro_arg",
+                    "kind": "positional",
+                }
+                for param in params_node.named_children
             ]
-            if params_node
+            if params_node is not None
             else []
         )
-        full = self._register_name(unit, short, line)
-        defn = CDefinition(
-            name=full,
-            short_name=short,
+
+        qualified_name = self._allocate_qualified_name(unit, short_name, line)
+        definition = CDefinition(
+            name=qualified_name,
+            short_name=short_name,
             kind="macro",
-            file=file,
+            file=relative_file,
             unit=unit,
             line=line,
             end_line=end_line,
             returns="macro",
-            parameters=params,
+            parameters=macro_params,
             source_bytes=source,
         )
-        self.definitions[full] = defn
-        self.macros[short].append(full)
+        self.definitions[qualified_name] = definition
+        self.macros[short_name].append(qualified_name)
 
-    def _record_function(self, node: Node, source: bytes, file: str, unit: str) -> None:
+    def _record_function(
+        self, node: Node, source: bytes, relative_file: str, unit: str
+    ) -> None:
         declarator = node.child_by_field_name("declarator")
-        short, params_node = _func_name_and_params(declarator, source)
-        if not short:
+        short_name, params_node = _extract_function_name_and_params(declarator, source)
+        if not short_name:
             return
+
         line = node.start_point.row + 1
         end_line = node.end_point.row + 1
-        is_static = _has_storage(node, source, "static")
-        is_inline = _has_storage(node, source, "inline")
-        full = self._register_name(unit, short, line)
-        defn = CDefinition(
-            name=full,
-            short_name=short,
+        is_static = _has_storage_specifier(node, source, "static")
+        is_inline = _has_storage_specifier(node, source, "inline")
+
+        qualified_name = self._allocate_qualified_name(unit, short_name, line)
+        definition = CDefinition(
+            name=qualified_name,
+            short_name=short_name,
             kind="function",
-            file=file,
+            file=relative_file,
             unit=unit,
             line=line,
             end_line=end_line,
             static=is_static,
             inline=is_inline,
-            returns=_return_type(node, source),
+            returns=_extract_return_type(node, source),
             parameters=_parse_parameters(params_node, source, self.typedefs),
             body_node=node.child_by_field_name("body"),
             source_bytes=source,
         )
-        self.definitions[full] = defn
-        self.file_defs[file][short].append(full)
-        if file.endswith(".h"):
-            self.header_defs[short].append(full)
-        elif not is_static:
-            self.global_defs[short].append(full)
+        self.definitions[qualified_name] = definition
+        self.file_defs[relative_file][short_name].append(qualified_name)
 
-    def _record_declaration(self, node: Node, source: bytes, file: str, unit: str) -> None:
+        if relative_file.endswith(".h"):
+            self.header_defs[short_name].append(qualified_name)
+        elif not is_static:
+            self.global_defs[short_name].append(qualified_name)
+
+    def _record_declaration(
+        self, node: Node, source: bytes, relative_file: str, unit: str
+    ) -> None:
         type_node = node.child_by_field_name("type")
-        struct_type = _extract_struct_type(type_node, source, self.typedefs)
+        struct_type = extract_struct_type(type_node, source, self.typedefs)
 
         for child in node.named_children:
             if child.type == "init_declarator":
-                value = child.child_by_field_name("value")
-                decl = child.child_by_field_name("declarator")
-                if value is not None and value.type == "initializer_list":
-                    # Macro-wrapped definitions like DEFINE_SCHED_CLASS(fair) = { ... }
-                    # parse with a parenthesized_declarator and hide the true struct type.
+                value_node = child.child_by_field_name("value")
+                declarator_node = child.child_by_field_name("declarator")
+                if value_node is not None and value_node.type == "initializer_list":
+                    # Macro-wrapped tables like DEFINE_SCHED_CLASS(fair) = { ... }
+                    # parse with a parenthesized_declarator and hide the struct type.
                     effective_type = (
                         None
-                        if decl is not None and decl.type == "parenthesized_declarator"
+                        if declarator_node is not None
+                        and declarator_node.type == "parenthesized_declarator"
                         else struct_type
                     )
-                    self._record_ops_initializer(value, source, file, effective_type)
+                    self._record_ops_initializer(
+                        value_node, source, relative_file, effective_type
+                    )
             elif child.type in {"function_declarator", "pointer_declarator"}:
-                short, params_node = _func_name_and_params(child, source)
-                if not short:
-                    continue
-                line = node.start_point.row + 1
-                end_line = node.end_point.row + 1
-                full = self._register_name(unit, short, line)
-                defn = CDefinition(
-                    name=full,
-                    short_name=short,
-                    kind="declaration",
-                    file=file,
-                    unit=unit,
-                    line=line,
-                    end_line=end_line,
-                    static=_has_storage(node, source, "static"),
-                    inline=_has_storage(node, source, "inline"),
-                    returns=_return_type(node, source),
-                    parameters=_parse_parameters(params_node, source, self.typedefs),
-                    source_bytes=source,
-                )
-                self.definitions[full] = defn
-                self.declarations[short].append(full)
+                self._record_prototype(node, child, source, relative_file, unit)
+
+    def _record_prototype(
+        self,
+        declaration_node: Node,
+        declarator: Node,
+        source: bytes,
+        relative_file: str,
+        unit: str,
+    ) -> None:
+        short_name, params_node = _extract_function_name_and_params(declarator, source)
+        if not short_name:
+            return
+
+        line = declaration_node.start_point.row + 1
+        end_line = declaration_node.end_point.row + 1
+        qualified_name = self._allocate_qualified_name(unit, short_name, line)
+
+        definition = CDefinition(
+            name=qualified_name,
+            short_name=short_name,
+            kind="declaration",
+            file=relative_file,
+            unit=unit,
+            line=line,
+            end_line=end_line,
+            static=_has_storage_specifier(declaration_node, source, "static"),
+            inline=_has_storage_specifier(declaration_node, source, "inline"),
+            returns=_extract_return_type(declaration_node, source),
+            parameters=_parse_parameters(params_node, source, self.typedefs),
+            source_bytes=source,
+        )
+        self.definitions[qualified_name] = definition
+        self.declarations[short_name].append(qualified_name)
 
     def _record_ops_initializer(
-        self, init_list: Node, source: bytes, file: str, struct_type: str | None
+        self,
+        initializer_list: Node,
+        source: bytes,
+        relative_file: str,
+        struct_type: str | None,
     ) -> None:
-        for item in init_list.named_children:
-            if item.type != "initializer_pair":
+        for entry in initializer_list.named_children:
+            if entry.type != "initializer_pair":
                 continue
-            designator = item.child_by_field_name("designator")
-            value = item.child_by_field_name("value")
-            if designator is None or value is None:
+
+            designator = entry.child_by_field_name("designator")
+            value_node = entry.child_by_field_name("value")
+            if (
+                designator is None
+                or value_node is None
+                or designator.type != "field_designator"
+            ):
                 continue
-            if designator.type != "field_designator":
-                continue
-            field_name = _text(designator, source).lstrip(".")
-            # Accept plain identifier or &identifier
-            target_ident = None
-            if value.type == "identifier":
-                target_ident = _text(value, source)
-            elif value.type == "pointer_expression" and value.named_children:
-                arg = value.named_children[0]
-                if arg.type == "identifier":
-                    target_ident = _text(arg, source)
-            if field_name and target_ident:
-                self.ops_entries.append((file, struct_type, field_name, target_ident))
+
+            field_name = node_text(designator, source).lstrip(".")
+            target_name = _extract_initializer_target(value_node, source)
+            if field_name and target_name:
+                self.ops_entries.append((relative_file, struct_type, field_name, target_name))
 
     def finalize_ops_tables(self) -> None:
         """Resolve designated-initializer function pointers to indexed definitions."""
-        for file, struct_type, field_name, ident in self.ops_entries:
-            resolved = self.resolve_symbol_in_file(file, ident)
-            if len(resolved) != 1:
+        for relative_file, struct_type, field_name, target_name in self.ops_entries:
+            matches = self.resolve_symbol_in_file(relative_file, target_name)
+            if len(matches) != 1:
                 continue
-            target = resolved[0]
+
+            target = matches[0]
             if self.definitions[target].kind != "function":
                 continue
-            label = struct_type or "macro"
+
+            struct_bucket = struct_type or "macro"
             if struct_type and target not in self.ops_by_type_field[(struct_type, field_name)]:
                 self.ops_by_type_field[(struct_type, field_name)].append(target)
-            if target not in self.ops_by_field[field_name][label]:
-                self.ops_by_field[field_name][label].append(target)
-        for values in self.ops_by_type_field.values():
-            values.sort()
-        for by_struct in self.ops_by_field.values():
-            for values in by_struct.values():
-                values.sort()
 
-    def resolve_symbol_in_file(self, file: str, name: str) -> list[str]:
+            if target not in self.ops_by_field[field_name][struct_bucket]:
+                self.ops_by_field[field_name][struct_bucket].append(target)
+
+        for targets in self.ops_by_type_field.values():
+            targets.sort()
+
+        for by_struct in self.ops_by_field.values():
+            for targets in by_struct.values():
+                targets.sort()
+
+    def resolve_symbol_in_file(self, relative_file: str, symbol_name: str) -> list[str]:
         """Resolve a C identifier following translation-unit linkage rules."""
-        local = self.file_defs.get(file, {}).get(name, [])
-        if local:
-            return sorted(local)
-        glob = self.global_defs.get(name, [])
-        if glob:
-            return sorted(glob)
-        header = self.header_defs.get(name, [])
-        if header:
-            included = self.includes.get(file, [])
-            matching = [
-                sym
-                for sym in header
-                if any(self.definitions[sym].file.endswith(inc) for inc in included)
+        local_matches = self.file_defs.get(relative_file, {}).get(symbol_name, [])
+        if local_matches:
+            return sorted(local_matches)
+
+        global_matches = self.global_defs.get(symbol_name, [])
+        if global_matches:
+            return sorted(global_matches)
+
+        header_matches = self.header_defs.get(symbol_name, [])
+        if header_matches:
+            file_includes = self.includes.get(relative_file, [])
+            preferred = [
+                symbol
+                for symbol in header_matches
+                if any(
+                    self.definitions[symbol].file.endswith(include_path)
+                    for include_path in file_includes
+                )
             ]
-            return sorted(matching or header)
-        macros = self.macros.get(name, [])
-        if macros:
-            return sorted(macros)
-        decls = self.declarations.get(name, [])
-        if decls:
-            return sorted(decls)
+            return sorted(preferred or header_matches)
+
+        macro_matches = self.macros.get(symbol_name, [])
+        if macro_matches:
+            return sorted(macro_matches)
+
+        declaration_matches = self.declarations.get(symbol_name, [])
+        if declaration_matches:
+            return sorted(declaration_matches)
+
         return []
 
     def entrypoint(self, query: str) -> str:
         if query in self.definitions:
             return query
-        # Prefer actual function definitions over declarations/macros when matching short names
-        func_matches = sorted(
-            name
-            for name, defn in self.definitions.items()
-            if defn.kind == "function"
-            and (defn.short_name == query or name.endswith(f".{query}"))
-        )
-        if len(func_matches) == 1:
-            return func_matches[0]
-        if len(func_matches) > 1:
-            raise ValueError(f"Ambiguous entrypoint {query}: {', '.join(func_matches)}")
 
-        all_matches = sorted(
+        # Prefer concrete function definitions over prototypes or macros on short-name lookup.
+        function_matches = sorted(
             name
-            for name, defn in self.definitions.items()
-            if defn.short_name == query or name.endswith(f".{query}")
+            for name, definition in self.definitions.items()
+            if definition.kind == "function"
+            and (definition.short_name == query or name.endswith(f".{query}"))
         )
-        if len(all_matches) == 1:
-            return all_matches[0]
-        if all_matches:
-            raise ValueError(f"Ambiguous entrypoint {query}: {', '.join(all_matches)}")
+        if len(function_matches) == 1:
+            return function_matches[0]
+        if len(function_matches) > 1:
+            raise ValueError(f"Ambiguous entrypoint {query}: {', '.join(function_matches)}")
+
+        any_matches = sorted(
+            name
+            for name, definition in self.definitions.items()
+            if definition.short_name == query or name.endswith(f".{query}")
+        )
+        if len(any_matches) == 1:
+            return any_matches[0]
+        if any_matches:
+            raise ValueError(f"Ambiguous entrypoint {query}: {', '.join(any_matches)}")
+
         raise ValueError(f"Unknown entrypoint {query}")
+
+
+def _extract_initializer_target(value_node: Node, source: bytes) -> str | None:
+    if value_node.type == "identifier":
+        return node_text(value_node, source)
+
+    if value_node.type == "pointer_expression" and value_node.named_children:
+        operand = value_node.named_children[0]
+        if operand.type == "identifier":
+            return node_text(operand, source)
+
+    return None
 
 
 def build_c_index(root: Path, scope: Path) -> CSourceIndex:
@@ -467,20 +563,22 @@ def build_c_index(root: Path, scope: Path) -> CSourceIndex:
 
     index = CSourceIndex()
     parser = Parser(_C_LANGUAGE)
-    base = scope.parent if scope.is_file() else scope
+    base_dir = scope.parent if scope.is_file() else scope
 
     if scope.is_file():
         if scope.suffix.lower() in {".c", ".h"} and not scope.is_symlink():
-            index.add_file(scope, root, base, parser)
+            index.add_file(scope, root, base_dir, parser)
     else:
-        for directory, dirs, files in os.walk(scope):
-            dirs[:] = sorted(
-                d for d in dirs if not d.startswith(".") and d not in _IGNORED_DIRS
+        for directory, subdirs, filenames in os.walk(scope):
+            subdirs[:] = sorted(
+                name
+                for name in subdirs
+                if not name.startswith(".") and name not in _IGNORED_DIRS
             )
-            for filename in sorted(files):
-                path = Path(directory) / filename
-                if path.suffix.lower() in {".c", ".h"} and not path.is_symlink():
-                    index.add_file(path, root, base, parser)
+            for filename in sorted(filenames):
+                file_path = Path(directory) / filename
+                if file_path.suffix.lower() in {".c", ".h"} and not file_path.is_symlink():
+                    index.add_file(file_path, root, base_dir, parser)
 
     index.finalize_ops_tables()
     return index
