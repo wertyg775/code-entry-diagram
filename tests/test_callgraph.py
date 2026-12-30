@@ -27,6 +27,10 @@ class CallGraphRenderTests(unittest.TestCase):
         self.assertIn('subgraph g1["kernel/sched/core.c"]', output)
         self.assertIn('subgraph g2["kernel/sched/fair.c"]', output)
         self.assertIn('subgraph g3["kernel/sched/rt.c"]', output)
+        # Multi-file nodes show :line inside their file subgraph
+        self.assertIn('(["__schedule() :6600"]):::root', output)
+        self.assertIn('["pick_next_task() :5980"]', output)
+        self.assertIn('["pick_next_task_fair() :8300"]', output)
         # Dispatch hub fans out to both sched_class implementations
         self.assertIn("class->pick_next_task", output)
         self.assertIn("-.->", output)
@@ -97,8 +101,9 @@ class CallGraphRenderTests(unittest.TestCase):
             budgeted = render_callgraph(facts, max_nodes=4)
             # Spine (entry, stage_a, stage_b) + largest leaf (big_leaf) survive budget=4
             self.assertIn("Visible nodes: `4/8`", budgeted)
-            self.assertIn('["stage_a() [+2]"]', budgeted)
-            self.assertIn('["big_leaf()"]', budgeted)
+            # Single-file graph includes filename:line directly on nodes
+            self.assertIn('["stage_a() · app.py:5 [+2]"]', budgeted)
+            self.assertIn('["big_leaf() · app.py:26"]', budgeted)
             self.assertIn("Collapsed (4 lower-priority nodes; pass `--all` to show)", budgeted)
             self.assertIn("`tiny_1()`", budgeted)
 
@@ -139,7 +144,7 @@ class CallGraphRenderTests(unittest.TestCase):
             facts.update(language=adapter.language, diagnostics=adapter.diagnostics)
 
             rendered = render_callgraph(facts)
-            self.assertIn("second() [zoom]", rendered)
+            self.assertIn("second() · flow.py:9 [zoom]", rendered)
             self.assertIn("truncated — zoom with `--entrypoint second`", rendered)
             self.assertIn("cycle", rendered)
             self.assertIn("×2", rendered)
@@ -292,11 +297,11 @@ class CallGraphRenderTests(unittest.TestCase):
         self.assertEqual(rendered.count(":::dispatch"), 2)
         self.assertIn("…-#62;set_next_task", rendered)
         self.assertIn("×2", rendered)
-        # Unexpanded depth-limited dispatch targets show [zoom], not "leaf (no body)"
-        self.assertIn("set_next_task_fair() [zoom]", rendered)
+        # Unexpanded depth-limited dispatch targets show :line and [zoom], not "leaf (no body)"
+        self.assertIn("set_next_task_fair() :10 [zoom]", rendered)
         self.assertIn("truncated — zoom with `--entrypoint set_next_task_fair`", rendered)
         self.assertNotIn("leaf (no body)", rendered)
-        # #ifdef variants display their guard cleanly instead of __L100/__L200
-        self.assertIn("pick() [CONFIG_SCHED_CORE]", rendered)
-        self.assertIn("pick() [!CONFIG_SCHED_CORE]", rendered)
+        # #ifdef variants display :line and their guard cleanly instead of __L100/__L200
+        self.assertIn("pick() :100 [CONFIG_SCHED_CORE]", rendered)
+        self.assertIn("pick() :200 [!CONFIG_SCHED_CORE]", rendered)
         self.assertIn("#ifdef CONFIG_SCHED_CORE", rendered)

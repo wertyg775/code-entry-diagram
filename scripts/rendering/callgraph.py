@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-MAX_LABEL_LENGTH = 44
+MAX_LABEL_LENGTH = 52
 DEFAULT_MAX_NODES = 24
 MAX_BOUNDARY_SAMPLE = 5
 MAX_COLLAPSED_LIST = 12
@@ -99,6 +99,62 @@ def _truncate_callee(callee: str, limit: int) -> str:
                 return shortened
 
     return _truncate_label(callee, limit)
+
+
+def _format_node_location(source: str | None, *, include_file: bool) -> str:
+    if not source or source == "external":
+        return ""
+
+    file_part, _, line = source.rpartition(":")
+    if not line:
+        return ""
+
+    if include_file and file_part:
+        return f" · {Path(file_part).name}:{line}"
+    return f" :{line}"
+
+
+def _format_node_label(
+    *,
+    display_name: str,
+    source: str | None,
+    include_file: bool,
+    is_truncated: bool,
+    collapsed_count: int,
+) -> str:
+    if " [" in display_name:
+        base_name, raw_guard = display_name.split(" [", 1)
+        guard_tag = f" [{raw_guard}"
+    else:
+        base_name = display_name
+        guard_tag = ""
+
+    location_tag = _format_node_location(source, include_file=include_file)
+
+    status_tag = ""
+    if is_truncated:
+        status_tag = " [zoom]"
+    elif collapsed_count:
+        status_tag = f" [+{collapsed_count}]"
+
+    # Keep the definition line and zoom/collapsed badge intact even when names are long.
+    reserved = len(location_tag) + len(status_tag)
+    name_budget = max(12, MAX_LABEL_LENGTH - reserved)
+    callable_part = f"{base_name}()"
+
+    if guard_tag:
+        remaining_for_guard = name_budget - len(callable_part)
+        if remaining_for_guard >= 8:
+            inner_guard = guard_tag[2:-1]
+            trimmed_guard = _truncate_label(inner_guard, remaining_for_guard - 3)
+            guard_tag = f" [{trimmed_guard}]"
+        else:
+            guard_tag = ""
+
+    if len(callable_part) + len(guard_tag) > name_budget:
+        callable_part = _truncate_label(callable_part, max(8, name_budget - len(guard_tag)))
+
+    return f"{callable_part}{location_tag}{guard_tag}{status_tag}"
 
 
 def _format_callable(display_name: str) -> str:
@@ -651,9 +707,10 @@ def _render_mermaid_diagram(
 
         for symbol in members:
             declaration = _format_node_declaration(
-                symbol=symbol,
                 node_id=node_ids[symbol],
                 display_name=display_names[symbol],
+                source=definitions.get(symbol, {}).get("source"),
+                include_file=(not use_subgraphs),
                 is_root=(symbol in root_set),
                 is_truncated=(symbol in truncated_targets),
                 collapsed_count=len(graph_view.collapsed_by_caller.get(symbol, [])),
@@ -745,22 +802,23 @@ def _render_mermaid_diagram(
 
 def _format_node_declaration(
     *,
-    symbol: str,
     node_id: str,
     display_name: str,
+    source: str | None,
+    include_file: bool,
     is_root: bool,
     is_truncated: bool,
     collapsed_count: int,
 ) -> str:
-    suffix = ""
-    if is_truncated:
-        suffix = " [zoom]"
-    elif collapsed_count:
-        suffix = f" [+{collapsed_count}]"
-
-    escaped_label = _escape_mermaid_label(
-        _truncate_label(f"{_format_callable(display_name)}{suffix}")
+    raw_label = _format_node_label(
+        display_name=display_name,
+        source=source,
+        include_file=include_file,
+        is_truncated=is_truncated,
+        collapsed_count=collapsed_count,
     )
+    escaped_label = _escape_mermaid_label(raw_label)
+
     if is_root:
         return f'{node_id}(["{escaped_label}"]):::root'
     if is_truncated:
