@@ -217,6 +217,10 @@ class BodyVisitor(ast.NodeVisitor):
                 "resolution": resolution,
                 "arguments": [ast.unparse(arg) for arg in (*node.args, *node.keywords)],
             }
+            if resolution == "external" and (name := dotted(node.func)):
+                alias = index.aliases.get(f"{self.definition.module}.{name.partition('.')[0]}")
+                if alias:
+                    site["boundary_group"] = alias.partition(".")[0]
             bindings.resolve(node, site)
             if self.resolver:
                 self.resolver.resolve_call(self.definition.file, node.func, site)

@@ -9,6 +9,7 @@ from adapters.registry import detect_language, get_spec
 from extraction.python.facts import extract
 from ir.validation import validate
 from jsonschema import ValidationError
+from rendering.callgraph import DEFAULT_MAX_NODES, render_callgraph
 from rendering.mermaid import render
 from resolution.client import LspError, session
 from traversal.models import Mode, TraversalRequest
@@ -61,6 +62,43 @@ def main() -> None:
         "analyze", parents=[planner], help="derive typed arguments, transformations and returns"
     )
 
+    explain = commands.add_parser(
+        "explain",
+        parents=[source],
+        help="deterministically render a call-graph map and reading index",
+    )
+    explain.add_argument(
+        "--lang",
+        help="source language (auto-detected from --scope when omitted)",
+    )
+    explain.add_argument(
+        "--mode",
+        choices=list(Mode),
+        help="traversal scope (default: entrypoint if one --entrypoint is given, else subsystem)",
+    )
+    explain.add_argument(
+        "--entrypoint",
+        action="append",
+        default=[],
+        help="entrypoint symbol(s); omit to discover subsystem roots",
+    )
+    explain.add_argument(
+        "--depth",
+        type=int,
+        help="maximum body depth (default: 2, or 0 for function mode)",
+    )
+    explain.add_argument(
+        "--max-nodes",
+        type=int,
+        default=DEFAULT_MAX_NODES,
+        help=f"maximum in-scope Mermaid nodes before collapsing leaves (default: {DEFAULT_MAX_NODES})",
+    )
+    explain.add_argument(
+        "--all",
+        action="store_true",
+        help="render all reachable in-scope nodes without budget collapsing",
+    )
+
     trace = commands.add_parser("trace", parents=[source], help="extract Python AST facts")
     trace.add_argument("--entrypoint", required=True, help="unique or qualified symbol")
     trace.add_argument(
@@ -73,17 +111,28 @@ def main() -> None:
 
     options = parser.parse_args()
     try:
-        if options.command in ("plan", "analyze"):
+        if options.command in ("plan", "analyze", "explain"):
             root = options.root.resolve()
             language = options.lang or detect_language(root, options.scope)
             spec = get_spec(language)
             if options.command == "analyze" and not spec.supports_dataflow:
                 raise ValueError(
-                    f"Typed data-flow analysis is not supported for '{spec.name}'; use plan"
+                    f"Typed data-flow analysis is not supported for '{spec.name}'; "
+                    "use explain or plan"
                 )
-            request = TraversalRequest(
-                Mode(options.mode), tuple(options.entrypoint), options.depth
-            )
+            if options.command == "explain":
+                mode = (
+                    Mode(options.mode)
+                    if options.mode
+                    else (Mode.ENTRYPOINT if len(options.entrypoint) == 1 else Mode.SUBSYSTEM)
+                )
+                depth = options.depth
+                if depth is None and mode != Mode.FUNCTION:
+                    depth = 2
+            else:
+                mode = Mode(options.mode)
+                depth = options.depth
+            request = TraversalRequest(mode, tuple(options.entrypoint), depth)
             server = _open_lsp(root, options.lsp, spec.lsp_command, spec.lsp_encoding)
             with server as client:
                 adapter = spec.create(
@@ -99,7 +148,12 @@ def main() -> None:
                 if options.command == "analyze":
                     assert isinstance(adapter, DataFlowAdapter)
                     adapter.analyze_dataflow(facts)
-            print(json.dumps(facts, indent=2, ensure_ascii=False))
+            if options.command == "explain":
+                print(
+                    render_callgraph(facts, max_nodes=options.max_nodes, show_all=options.all)
+                )
+            else:
+                print(json.dumps(facts, indent=2, ensure_ascii=False))
             return
         if options.command == "trace":
             root = options.root.resolve()
