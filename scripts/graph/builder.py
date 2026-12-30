@@ -37,13 +37,16 @@ def build_graph(source: Source, roots: list[str], depth: int | None) -> CallGrap
                         continue
                     bindings[key].add(candidate)
                     for dispatch in callbacks[key]:
-                        dispatch["candidates"].append(candidate)
+                        if candidate not in dispatch["candidates"]:
+                            dispatch["candidates"].append(candidate)
                         schedule(candidate, level + 1)
             if dispatch := site.get("dispatch"):
                 if dispatch["kind"] == "callback":
                     key = (name, site["callee"])
                     callbacks[key].append(dispatch)
-                    dispatch["candidates"].extend(sorted(bindings[key]))
+                    for candidate in sorted(bindings[key]):
+                        if candidate not in dispatch["candidates"]:
+                            dispatch["candidates"].append(candidate)
                 for candidate in dispatch["candidates"]:
                     schedule(candidate, level + 1)
     return graph

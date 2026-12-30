@@ -45,25 +45,39 @@ def parameters(definition: Definition) -> list[dict]:
     return result
 
 
+def _line_span(node: ast.AST) -> int | None:
+    start = getattr(node, "lineno", None)
+    end = getattr(node, "end_lineno", None)
+    if start is not None and end is not None and end >= start:
+        return end - start + 1
+    return None
+
+
 def signature(index: SourceIndex, definition: Definition) -> dict:
     node = definition.node
     if isinstance(node, ast.ClassDef):
         init = index.definitions.get(f"{definition.name}.__init__")
-        return {
+        result = {
             "kind": "constructor",
             "source": definition.source,
             "parameters": parameters(init) if init else None,
             "returns": node.name,
             "fields": index.fields[definition.name],
         }
+        if (lines := _line_span(init.node if init else node)) is not None:
+            result["lines"] = lines
+        return result
 
-    return {
+    result = {
         "kind": "method" if definition.owner else "function",
         "source": definition.source,
         "async": isinstance(node, ast.AsyncFunctionDef),
         "parameters": parameters(definition),
         "returns": annotation(node.returns),
     }
+    if (lines := _line_span(node)) is not None:
+        result["lines"] = lines
+    return result
 
 
 class BodyVisitor(ast.NodeVisitor):
@@ -224,6 +238,8 @@ class BodyVisitor(ast.NodeVisitor):
 
 
 class PythonSource:
+    language = "python"
+
     def __init__(
         self,
         root: Path,
@@ -241,6 +257,41 @@ class PythonSource:
         )
         self.planning = planning
         self.call_nodes = call_nodes
+
+    @property
+    def diagnostics(self) -> list[str]:
+        return self.index.diagnostics
+
+    def discover(self, entrypoints: tuple[str, ...]) -> list[dict]:
+        from extraction.python.discovery import discover
+
+        return discover(self.index, entrypoints)
+
+    def classify_unresolved(self, site: dict) -> tuple[str, str]:
+        resolution = site["resolution"]
+        if resolution == "external":
+            return "boundary", (
+                "external definition" if site.get("evidence") else "import outside scope"
+            )
+        if resolution == "external_receiver":
+            return "boundary", "external return type"
+        if resolution == "external_factory":
+            return "boundary", "external factory result"
+        if resolution == "builtin":
+            return "excluded", "built-in"
+        return "unresolved", resolution
+
+    def is_leaf(self, name: str, definition: dict, reason: str) -> bool:
+        return definition.get("kind") == "constructor" and definition.get("parameters") is None
+
+    def analyze_dataflow(self, plan_result: dict) -> None:
+        if self.call_nodes is None:
+            raise ValueError(
+                "PythonSource must be created with call_nodes for data-flow analysis"
+            )
+        from extraction.python.dataflow import analyze
+
+        analyze(self.index, plan_result, self.call_nodes)
 
     def signature(self, name: str) -> dict:
         return signature(self.index, self.index.definitions[name])

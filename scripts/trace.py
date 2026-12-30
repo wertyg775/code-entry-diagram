@@ -4,15 +4,23 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 
-from extraction.python.dataflow import analyze
-from extraction.python.discovery import discover
-from extraction.python.facts import PythonSource, extract
+from adapters.protocol import DataFlowAdapter
+from adapters.registry import detect_language, get_spec
+from extraction.python.facts import extract
 from ir.validation import validate
 from jsonschema import ValidationError
 from rendering.mermaid import render
 from resolution.client import LspError, session
 from traversal.models import Mode, TraversalRequest
 from traversal.planner import plan
+
+
+def _open_lsp(root: Path, enabled: bool, command: tuple[str, ...] | None, encoding: str | None):
+    if not enabled:
+        return nullcontext()
+    if not command:
+        raise ValueError("--lsp is not configured for this language")
+    return session(root, *command, require_encoding=encoding)
 
 
 def main() -> None:
@@ -25,12 +33,16 @@ def main() -> None:
 
     source = argparse.ArgumentParser(add_help=False, parents=[common])
     source.add_argument(
-        "--lsp", action="store_true", help="resolve Python types and symbols with ty server"
+        "--lsp", action="store_true", help="resolve symbols and types with a language server"
     )
     source.add_argument(
         "--scope", type=Path, default=Path("."), help="directory under root to index"
     )
     planner = argparse.ArgumentParser(add_help=False, parents=[source])
+    planner.add_argument(
+        "--lang",
+        help="source language (auto-detected from --scope when omitted)",
+    )
     planner.add_argument("--mode", choices=list(Mode), required=True)
     planner.add_argument(
         "--entrypoint",
@@ -61,27 +73,42 @@ def main() -> None:
 
     options = parser.parse_args()
     try:
-        if options.command in ("trace", "plan", "analyze"):
+        if options.command in ("plan", "analyze"):
             root = options.root.resolve()
-            server = session(root, "ty", "server") if options.lsp else nullcontext()
+            language = options.lang or detect_language(root, options.scope)
+            spec = get_spec(language)
+            if options.command == "analyze" and not spec.supports_dataflow:
+                raise ValueError(
+                    f"Typed data-flow analysis is not supported for '{spec.name}'; use plan"
+                )
+            request = TraversalRequest(
+                Mode(options.mode), tuple(options.entrypoint), options.depth
+            )
+            server = _open_lsp(root, options.lsp, spec.lsp_command, spec.lsp_encoding)
             with server as client:
-                if options.command != "trace":
-                    request = TraversalRequest(
-                        Mode(options.mode), tuple(options.entrypoint), options.depth
-                    )
-                    nodes = {} if options.command == "analyze" else None
-                    adapter = PythonSource(
-                        root, options.scope, client, planning=True, call_nodes=nodes
-                    )
-                    roots = discover(adapter.index, request.entrypoints)
-                    facts = plan(adapter, request, roots)
-                    facts.update(language="python", diagnostics=adapter.index.diagnostics)
-                    if nodes is not None:
-                        analyze(adapter.index, facts, nodes)
-                else:
-                    facts = extract(
-                        root, options.scope, options.entrypoint, options.depth, client=client
-                    )
+                adapter = spec.create(
+                    root,
+                    options.scope,
+                    client,
+                    planning=True,
+                    collect_dataflow=(options.command == "analyze"),
+                )
+                roots = adapter.discover(request.entrypoints)
+                facts = plan(adapter, request, roots)
+                facts.update(language=adapter.language, diagnostics=adapter.diagnostics)
+                if options.command == "analyze":
+                    assert isinstance(adapter, DataFlowAdapter)
+                    adapter.analyze_dataflow(facts)
+            print(json.dumps(facts, indent=2, ensure_ascii=False))
+            return
+        if options.command == "trace":
+            root = options.root.resolve()
+            spec = get_spec("python")
+            server = _open_lsp(root, options.lsp, spec.lsp_command, spec.lsp_encoding)
+            with server as client:
+                facts = extract(
+                    root, options.scope, options.entrypoint, options.depth, client=client
+                )
             print(json.dumps(facts, indent=2, ensure_ascii=False))
             return
         if options.trace == "-":

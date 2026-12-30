@@ -31,7 +31,7 @@ def plan(source: Source, request: TraversalRequest, roots: list[dict]) -> dict:
         for site in body["calls"]:
             target = site["target"]
             cyclic = groups[caller] == groups.get(target)
-            action, reason = classify(site, graph, request.mode, seen, cyclic)
+            action, reason = classify(site, graph, request.mode, seen, cyclic, source)
             if action == Action.EXPAND and caller not in direct and target in direct:
                 action, reason = Action.REFERENCE, "shared definition"
             if action == Action.EXPAND:

@@ -10,10 +10,19 @@ class LspError(RuntimeError):
 
 
 class Client:
-    def __init__(self, runner: asyncio.Runner, process: asyncio.subprocess.Process):
+    def __init__(
+        self,
+        runner: asyncio.Runner,
+        process: asyncio.subprocess.Process,
+        *,
+        timeout: float = 10.0,
+    ):
         self.runner = runner
         self.process = process
+        self.timeout = timeout
         self.sequence = 0
+        self.position_encoding = "utf-16"
+        self.capabilities: dict = {}
 
     def send(self, **message) -> None:
         data = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode()
@@ -44,7 +53,7 @@ class Client:
         self.sequence += 1
         self.send(id=self.sequence, method=method, params=params)
         try:
-            reply = self.runner.run(asyncio.wait_for(self.response(), timeout=10))
+            reply = self.runner.run(asyncio.wait_for(self.response(), timeout=self.timeout))
         except TimeoutError as error:
             raise LspError(f"Language server timed out during {method}") from error
         except asyncio.IncompleteReadError as error:
@@ -53,7 +62,14 @@ class Client:
             raise LspError(f"{method}: {reply['error']['message']}")
         return reply["result"]
 
-    def initialize(self, root: Path) -> None:
+    def initialize(
+        self,
+        root: Path,
+        *,
+        position_encodings: tuple[str, ...] = ("utf-8", "utf-16"),
+        require_encoding: str | None = None,
+    ) -> None:
+        encodings = [require_encoding] if require_encoding else list(position_encodings)
         result = self.request(
             "initialize",
             {
@@ -61,18 +77,27 @@ class Client:
                 "rootUri": root.as_uri(),
                 "workspaceFolders": [{"name": root.name, "uri": root.as_uri()}],
                 "capabilities": {
-                    "general": {"positionEncodings": ["utf-8"]},
+                    "general": {"positionEncodings": encodings},
                     "textDocument": {"hover": {"contentFormat": ["plaintext"]}},
                 },
             },
         )
-        if result["capabilities"].get("positionEncoding") != "utf-8":
-            raise LspError("Python AST positions require an LSP server supporting UTF-8")
+        self.capabilities = (result or {}).get("capabilities", {})
+        self.position_encoding = self.capabilities.get("positionEncoding", "utf-16")
+        if require_encoding and self.position_encoding != require_encoding:
+            raise LspError(
+                f"LSP server negotiated {self.position_encoding!r}, expected {require_encoding!r}"
+            )
         self.send(method="initialized", params={})
 
 
 @contextmanager
-def session(root: Path, *command: str):
+def session(
+    root: Path,
+    *command: str,
+    require_encoding: str | None = None,
+    timeout: float = 10.0,
+):
     with asyncio.Runner() as runner:
         process = runner.run(
             asyncio.create_subprocess_exec(
@@ -82,9 +107,9 @@ def session(root: Path, *command: str):
                 stdout=asyncio.subprocess.PIPE,
             )
         )
-        client = Client(runner, process)
+        client = Client(runner, process, timeout=timeout)
         try:
-            client.initialize(root)
+            client.initialize(root, require_encoding=require_encoding)
             yield client
             client.request("shutdown")
             client.send(method="exit", params=None)
