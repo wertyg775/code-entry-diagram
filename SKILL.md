@@ -1,38 +1,47 @@
 ---
 name: typed-entrypoint-diagram
-description: Explain functions, entrypoints and subsystems using typed Mermaid data-flow graphs. Plan reachable calls, track coverage and show where results split or converge.
+description: Deterministically map codebases from entrypoints using Mermaid call-graph diagrams and file:line reading indexes (Python and C), with optional typed data-flow traces for Python.
 ---
 
-# Typed Entrypoint Diagrams
+# Entrypoint Diagrams & Guided Reading
 
-Trace the lifecycle of data through the call graph. For each significant object, identify its producer, any transformation or extraction, and its consumer. Start at the requested entrypoint, or locate the public entrypoint of the named component. Treat inputs supplied by the caller as the trace boundary unless asked to go further.
+Explain unfamiliar subsystems and features by generating deterministic Mermaid diagrams and a `file:line` reading index directly from source code. Start at the requested entrypoint (or let the tool discover subsystem roots), then zoom into sub-stages smoothly rather than dumping an entire codebase into one graph.
 
-## Follow the source
+## Primary workflow: Tier 1 deterministic `explain`
 
-- Inspect signatures, constructors, return expressions, and call sites. Record producers before their consumers. Include relevant adapters, external calls, and callbacks; omit incidental built-ins.
-- Show where an object is created, loaded, wrapped, extracted, transformed, or reused. Name the field that carries it. If a function takes a wrapper, show that wrapper on the call, not the nested value. Distinguish a new object from a reused one even when both have the same type.
-- Use the actual function name and declared input types in parameter order, excluding implicit receivers. Preserve the source language's type syntax, including generics, unions, and optionality. Distinguish omitted defaults from supplied arguments.
-- Keep declared parameter and return types separate from concrete values and narrowed types. For example, a caller may pass `list[TimestampValues]` to an `Iterable[TimestampValues]` parameter whose loop yields `TimestampValues`. Show all three roles when relevant. Never infer types from variable names. Label source-supported inferences and leave unknowns unresolved.
-
-## Connect sections
-
-- **Handoff:** Connect each producer to the exact consuming argument using `inputs`. A field path starts at the producer's return type. Reuse a single producer ID for all consumers. Keep collaborating calls together: the renderer merges the entrypoint and handoffs into one data-flow graph. Numbers on edges identify receiving argument positions, not execution order.
-- **Expansion:** A section opens up a call already shown. Identify the parent section and call; do not present it as another invocation after the parent returns. Expand shared helpers once.
-- **Branch:** A section follows a conditional path. Identify the originating call and trigger. Review `conditional_expansions` alongside `dispatch` sites. Show candidate visitor hooks and callbacks as alternatives, never as guaranteed calls. Report missing candidates and depth-limited handlers.
-
-Arrows represent data dependencies only. Never link calls just because they are consecutive. Prefer a focused graph with real fan-out and fan-in over one diagram per invocation.
-
-## Build and render the trace
-
-Run the CLI from the source root. Set `SKILL_DIR` to this skill's absolute directory. Use temporary files outside the project or stdin (`-`) for trace data.
-
-1. For Python, run `analyze --lsp` first with the smallest directory containing the component. Use `function` for direct calls only, `entrypoint` for a named walkthrough, and `subsystem` for a component. Omit `--entrypoint` for discovery or repeat it to supply exact subsystem roots. Use Python 3.11 or newer and the same root for analysis and rendering. For other languages inspect the source directly.
-2. Follow the plan's expansions once across roots. Trace `bindings` and `flow.returns` back through `flow.steps` to actual producers. Preserve alternatives and review unresolved evidence, diagnostics and possible implementations against source. Use [the trace guide](references/mermaid.md) and [schema](references/trace.schema.json) to construct typed handoffs. Build a trace per root; link shared expansions by qualified name rather than explaining them twice. Do not infer data edges or execution order from traversal order.
-3. Use `render` for normal requests. It validates before producing Markdown. Use `validate` alone to diagnose an existing trace. Correct errors against the source and retry; do not bypass validation or invent facts to make it pass.
+Run the CLI from the repository root. Set `SKILL_DIR` to this skill's absolute directory. Language is auto-detected from `--scope` (or pass `--lang python|c`).
 
 ```sh
-uv run --no-project --with jsonschema==4.23.0 --with ty==1.5.0 python -B "$SKILL_DIR/scripts/trace.py" analyze --lsp --mode entrypoint --entrypoint "$SYMBOL" --scope "$SOURCE_DIR"
-uv run --no-project --with jsonschema==4.23.0 python -B "$SKILL_DIR/scripts/trace.py" render "$TRACE_JSON"
+# Python (fast AST baseline; add --lsp for semantic local-receiver resolution)
+uv run --no-project --with jsonschema==4.23.0 --with ty==1.5.0 \
+  python -B "$SKILL_DIR/scripts/trace.py" explain --scope "$SOURCE_DIR" --entrypoint "$SYMBOL" --lsp
+
+# C (zero-build Tree-sitter extraction — works on raw checkouts like kernel/sched)
+uv run --no-project --with jsonschema==4.23.0 --with tree-sitter==0.27.0 --with tree-sitter-c==0.24.2 \
+  python -B "$SKILL_DIR/scripts/trace.py" explain --scope "$SOURCE_DIR" --entrypoint "$SYMBOL"
 ```
 
-Return generated diagrams unchanged. For subsystem requests, include root evidence and call-site coverage. Report unresolved, truncated or omitted paths and relevant diagnostics; never claim runtime completeness. Do not hand-author Mermaid, probe the renderer, or repeat diagrams in prose. If the tool cannot run, report the blocker.
+### Reading and zooming smoothly
+
+1. **Choose the smallest `--scope` containing the subsystem** (for example, `kernel/sched` or `src/core/rule_engine`). Calls leaving `--scope` are clustered as external boundaries.
+2. **Start with the default progressive view** (`--depth 2`, `--max-nodes 24`). Omit `--entrypoint` for subsystem root discovery, or pass `--mode function` for direct callees of a single function.
+3. **Follow `[zoom]` and collapsed handles on demand.** When the user wants to inspect a truncated node or collapsed branch, re-run `explain --scope "$SOURCE_DIR" --entrypoint "$NEXT_SYMBOL"` (or pass `--all` / higher `--max-nodes` for one function's full neighborhood).
+4. **Return generated Markdown unchanged.** Keep the Mermaid diagram, `Where to Read` table, `Boundaries & Collapsed`, `Unresolved & Diagnostics`, and `Coverage` summary intact. Do not hand-author Mermaid, invent missing edges, or repeat the diagram in prose.
+5. **Stay epistemically honest.** Indirect dispatch (`class->pick_next_task`, callbacks, visitor hooks) shows *possible* targets with dashed edges, never guaranteed runtime calls. Surface unresolved sites and diagnostics rather than claiming completeness.
+
+## Deep-dive workflow: Tier 2 typed data-flow traces (Python)
+
+Use Tier 2 only when the user specifically asks to trace **object creation, field extraction, transformations, and argument-level provenance** inside a Python entrypoint or function:
+
+1. Run `analyze --lsp` to extract intraprocedural argument bindings and value provenance:
+   ```sh
+   uv run --no-project --with jsonschema==4.23.0 --with ty==1.5.0 \
+     python -B "$SKILL_DIR/scripts/trace.py" analyze --lsp --mode entrypoint --entrypoint "$SYMBOL" --scope "$SOURCE_DIR"
+   ```
+2. Follow [the trace guide](references/mermaid.md) and [schema](references/trace.schema.json) to build typed handoff JSON from source evidence. Keep declared parameter/return types separate from inferred values; link producers to exact receiving arguments; use `expansion` and `branch` sections rather than fabricating data edges between consecutive calls.
+3. Validate and render via `render` (using stdin `-` or a temporary file outside the project):
+   ```sh
+   uv run --no-project --with jsonschema==4.23.0 \
+     python -B "$SKILL_DIR/scripts/trace.py" render "$TRACE_JSON"
+   ```
+   Correct validation errors against source; never bypass validation or invent facts. If the tool cannot run, report the blocker directly.
