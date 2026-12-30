@@ -1,13 +1,72 @@
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-MAX_LABEL = 44
+MAX_LABEL_LENGTH = 44
 DEFAULT_MAX_NODES = 24
+MAX_BOUNDARY_SAMPLE = 5
+MAX_COLLAPSED_LIST = 12
+MAX_UNRESOLVED_LIST = 15
+MAX_DIAGNOSTICS_LIST = 10
 
 
-def _quote(text: str) -> str:
+@dataclass(frozen=True)
+class _IncomingCall:
+    caller: str
+    location: str
+    via: str | None = None
+
+
+@dataclass
+class _CallEdge:
+    caller: str
+    target: str
+    kind: str  # "call" | "cycle" | "dispatch"
+    order: int
+    count: int
+    locations: list[str]
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class _DispatchHub:
+    caller: str
+    order: int
+    location: str
+    callee: str
+    candidates: list[str]
+    unexpanded: dict[str, str]
+
+
+@dataclass
+class _BoundaryCluster:
+    name: str
+    reason: str
+    callees: list[str] = field(default_factory=list)
+    call_count: int = 0
+
+
+@dataclass(frozen=True)
+class _UnresolvedSite:
+    caller: str
+    location: str
+    callee: str
+    reason: str
+    candidates: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _GraphView:
+    edges_by_caller: dict[str, list[_CallEdge]]
+    dispatch_hubs: list[_DispatchHub]
+    boundary_clusters: dict[str, _BoundaryCluster]
+    boundary_edges: dict[tuple[str, str], list[str]]
+    unresolved_sites: list[_UnresolvedSite]
+    collapsed_by_caller: dict[str, list[str]]
+
+
+def _escape_mermaid_label(text: str) -> str:
     return (
         text.replace('"', "#quot;")
         .replace("<", "#60;")
@@ -17,80 +76,76 @@ def _quote(text: str) -> str:
     )
 
 
-def _truncate(text: str, limit: int = MAX_LABEL) -> str:
+def _truncate_label(text: str, limit: int = MAX_LABEL_LENGTH) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "…"
 
 
-def _source_file(source: str | None) -> str:
+def _extract_source_file(source: str | None) -> str:
     if not source or source == "external":
         return "external"
     return source.rsplit(":", 1)[0]
 
 
-def _short_source(source: str | None) -> str:
+def _format_short_location(source: str | None) -> str:
     if not source or source == "external":
         return "external"
+
     file_part, _, line = source.rpartition(":")
     if not file_part:
         return source
     return f"{Path(file_part).name}:{line}"
 
 
-def _short_symbol(name: str, definition: dict[str, Any] | None) -> str:
-    parts = name.split(".")
+def _short_symbol_name(qualified_name: str, definition: dict[str, Any] | None) -> str:
+    parts = qualified_name.split(".")
     if definition and definition.get("kind") == "method" and len(parts) >= 2:
         return f"{parts[-2]}.{parts[-1]}"
     return parts[-1]
 
 
-def _boundary_cluster(site: dict[str, Any], definitions: dict[str, dict[str, Any]]) -> str:
+def _resolve_boundary_cluster(
+    site: dict[str, Any], definitions: dict[str, dict[str, Any]]
+) -> str:
     if group := site.get("boundary_group"):
         return str(group)
+
     target = site.get("target")
     if target and target in definitions:
         source = definitions[target].get("source")
         if source and source != "external":
-            return _source_file(source)
+            return _extract_source_file(source)
         return target.partition(".")[0]
+
     evidence = site.get("evidence") or []
     if evidence:
-        first = str(evidence[0])
-        if "/" in first or first.endswith((".h", ".hpp", ".pyi", ".py", ".c")):
-            return first.rsplit(":", 1)[0]
-        return first.partition(".")[0]
+        first_entry = str(evidence[0])
+        if "/" in first_entry or first_entry.endswith((".h", ".hpp", ".pyi", ".py", ".c")):
+            return first_entry.rsplit(":", 1)[0]
+        return first_entry.partition(".")[0]
+
     callee = str(site.get("callee", ""))
     if "." in callee:
         return callee.partition(".")[0]
     if "->" in callee:
         return callee.partition("->")[0]
+
     return str(site.get("reason") or "external")
 
 
-@dataclass
-class _EdgeRecord:
-    caller: str
-    target: str
-    kind: str  # "call" | "cycle" | "dispatch"
-    order: int
-    count: int
-    sources: list[str]
-    label: str = ""
-
-
-def _compute_depths_and_order(
+def _compute_traversal_metrics(
     roots: list[str], bodies: dict[str, dict[str, Any]]
-) -> tuple[dict[str, int], dict[str, int], dict[str, list[tuple[str, str, str | None]]]]:
+) -> tuple[dict[str, int], dict[str, int], dict[str, list[_IncomingCall]]]:
     """Compute BFS depth, first-seen reading order, and incoming call sites per symbol."""
     depths: dict[str, int] = {}
-    order: dict[str, int] = {}
-    callers_of: dict[str, list[tuple[str, str, str | None]]] = defaultdict(list)
+    reading_order: dict[str, int] = {}
+    incoming_calls: dict[str, list[_IncomingCall]] = defaultdict(list)
     queue: deque[str] = deque()
 
     def register(symbol: str, depth: int) -> None:
-        if symbol not in order:
-            order[symbol] = len(order)
+        if symbol not in reading_order:
+            reading_order[symbol] = len(reading_order)
         if symbol not in depths:
             depths[symbol] = depth
             queue.append(symbol)
@@ -100,26 +155,31 @@ def _compute_depths_and_order(
 
     while queue:
         caller = queue.popleft()
-        level = depths[caller]
+        caller_depth = depths[caller]
         body = bodies.get(caller)
         if not body:
             continue
+
         for site in body.get("calls", []):
             action = site.get("action")
-            source = site.get("source", "")
+            location = site.get("source", "")
             target = site.get("target")
+
             if target and action in {"expand", "reference", "truncated", "leaf", "boundary"}:
-                callers_of[target].append((caller, source, None))
+                incoming_calls[target].append(_IncomingCall(caller, location))
                 if action != "boundary":
-                    register(target, level + 1)
+                    register(target, caller_depth + 1)
+
             if action == "dispatch":
                 dispatch = site.get("dispatch") or {}
-                via = site.get("callee", "dispatch")
+                via_expression = site.get("callee", "dispatch")
                 for candidate in dispatch.get("candidates", []):
-                    callers_of[candidate].append((caller, source, via))
-                    register(candidate, level + 1)
+                    incoming_calls[candidate].append(
+                        _IncomingCall(caller, location, via=via_expression)
+                    )
+                    register(candidate, caller_depth + 1)
 
-    return depths, order, callers_of
+    return depths, reading_order, incoming_calls
 
 
 def _select_visible_symbols(
@@ -128,8 +188,8 @@ def _select_visible_symbols(
     bodies: dict[str, dict[str, Any]],
     boundaries: dict[str, str],
     depths: dict[str, int],
-    order: dict[str, int],
-    callers_of: dict[str, list[tuple[str, str, str | None]]],
+    reading_order: dict[str, int],
+    incoming_calls: dict[str, list[_IncomingCall]],
     *,
     max_nodes: int,
     show_all: bool,
@@ -137,9 +197,11 @@ def _select_visible_symbols(
     """Select which internal symbols appear as Mermaid nodes under the visual budget."""
     root_set = set(roots)
     internal_symbols = [
-        name
-        for name in sorted(depths, key=lambda s: (depths[s], order.get(s, 0), s))
-        if name in definitions and name not in boundaries
+        symbol
+        for symbol in sorted(
+            depths, key=lambda name: (depths[name], reading_order.get(name, 0), name)
+        )
+        if symbol in definitions and symbol not in boundaries
     ]
 
     if show_all or len(internal_symbols) <= max_nodes:
@@ -147,18 +209,13 @@ def _select_visible_symbols(
 
     spine_actions = {"expand", "reference", "truncated", "dispatch"}
     has_internal_calls = {
-        name: any(
+        symbol: any(
             site.get("action") in spine_actions
-            for site in bodies.get(name, {}).get("calls", [])
+            for site in bodies.get(symbol, {}).get("calls", [])
         )
-        for name in internal_symbols
+        for symbol in internal_symbols
     }
-    truncated_targets = {
-        site["target"]
-        for body in bodies.values()
-        for site in body.get("calls", [])
-        if site.get("action") == "truncated" and site.get("target")
-    }
+    truncated_targets = _find_truncated_targets(bodies)
     dispatch_targets = {
         candidate
         for body in bodies.values()
@@ -167,62 +224,695 @@ def _select_visible_symbols(
         for candidate in (site.get("dispatch") or {}).get("candidates", [])
     }
 
-    def priority(name: str) -> tuple[int, int, int, int, int, int]:
-        depth = depths[name]
-        seen = order.get(name, 0)
-        lines = int(definitions[name].get("lines") or 0)
-        fan_in = len({caller for caller, _, _ in callers_of.get(name, ())})
-        is_spine = has_internal_calls[name] or name in dispatch_targets
-        is_zoom = name in truncated_targets
-        if name in root_set:
-            return (0, depth, 0, seen, 0, 0)
-        if depth == 1 and (is_spine or is_zoom):
-            return (1, depth, 0, seen, 0, 0)
-        if depth == 1:
-            return (2, depth, 0, seen, -lines, fan_in)
-        # Depth >= 2: breadth-first by depth; within each depth keep spine/dispatch
-        # before substantive leaves, and larger helpers before tiny utilities.
-        sub_tier = 0 if is_spine else (1 if not is_zoom else 2)
-        return (3, depth, sub_tier, -lines, fan_in, seen)
+    def selection_priority(symbol: str) -> tuple[int, int, int, int, int, int]:
+        depth = depths[symbol]
+        seen_index = reading_order.get(symbol, 0)
+        line_count = int(definitions[symbol].get("lines") or 0)
+        caller_count = len({call.caller for call in incoming_calls.get(symbol, ())})
+        is_spine = has_internal_calls[symbol] or symbol in dispatch_targets
+        is_zoom_target = symbol in truncated_targets
 
-    ranked = sorted(internal_symbols, key=priority)
+        if symbol in root_set:
+            return (0, depth, 0, seen_index, 0, 0)
+        if depth == 1 and (is_spine or is_zoom_target):
+            return (1, depth, 0, seen_index, 0, 0)
+        if depth == 1:
+            return (2, depth, 0, seen_index, -line_count, caller_count)
+
+        # At depth >= 2, prioritize breadth-first spine/dispatch hubs before
+        # substantive leaves, and larger helpers before tiny shared utilities.
+        sub_tier = 0 if is_spine else (1 if not is_zoom_target else 2)
+        return (3, depth, sub_tier, -line_count, caller_count, seen_index)
+
+    ranked_symbols = sorted(internal_symbols, key=selection_priority)
     selected_set = set(roots)
-    for name in ranked:
+    for symbol in ranked_symbols:
         if len(selected_set) >= max_nodes:
             break
-        selected_set.add(name)
+        selected_set.add(symbol)
 
-    visible = [name for name in internal_symbols if name in selected_set]
-    collapsed = [name for name in internal_symbols if name not in selected_set]
+    visible = [symbol for symbol in internal_symbols if symbol in selected_set]
+    collapsed = [symbol for symbol in internal_symbols if symbol not in selected_set]
     return visible, collapsed
 
 
-def _display_names(
+def _find_truncated_targets(bodies: dict[str, dict[str, Any]]) -> set[str]:
+    return {
+        site["target"]
+        for body in bodies.values()
+        for site in body.get("calls", [])
+        if site.get("action") == "truncated" and site.get("target")
+    }
+
+
+def _build_display_names(
     symbols: list[str], definitions: dict[str, dict[str, Any]]
 ) -> dict[str, str]:
-    short = {name: _short_symbol(name, definitions.get(name)) for name in symbols}
-    counts: dict[str, int] = defaultdict(int)
-    for label in short.values():
-        counts[label] += 1
+    short_names = {
+        symbol: _short_symbol_name(symbol, definitions.get(symbol)) for symbol in symbols
+    }
+    name_counts: dict[str, int] = defaultdict(int)
+    for short_name in short_names.values():
+        name_counts[short_name] += 1
 
-    resolved = {}
-    for name, label in short.items():
-        if counts[label] == 1:
-            resolved[name] = label
+    display_names: dict[str, str] = {}
+    for symbol, short_name in short_names.items():
+        if name_counts[short_name] == 1:
+            display_names[symbol] = short_name
+            continue
+
+        file_stem = Path(_extract_source_file(definitions.get(symbol, {}).get("source"))).stem
+        if file_stem and file_stem != "external":
+            display_names[symbol] = f"{file_stem}.{short_name}"
         else:
-            file_stem = Path(_source_file(definitions.get(name, {}).get("source"))).stem
-            candidate = (
-                f"{file_stem}.{label}" if file_stem and file_stem != "external" else name
+            display_names[symbol] = symbol
+
+    resolved_counts: dict[str, int] = defaultdict(int)
+    for label in display_names.values():
+        resolved_counts[label] += 1
+
+    for symbol, label in list(display_names.items()):
+        if resolved_counts[label] > 1:
+            display_names[symbol] = symbol
+
+    return display_names
+
+
+def _collect_graph_view(
+    visible_symbols: list[str],
+    collapsed_set: set[str],
+    definitions: dict[str, dict[str, Any]],
+    bodies: dict[str, dict[str, Any]],
+    depths: dict[str, int],
+    display_names: dict[str, str],
+) -> _GraphView:
+    """Partition call sites of visible bodies into edges, dispatch hubs, boundaries, and gaps."""
+    visible_set = set(visible_symbols)
+    edges_by_caller: dict[str, list[_CallEdge]] = defaultdict(list)
+    dispatch_hubs: list[_DispatchHub] = []
+    boundary_clusters: dict[str, _BoundaryCluster] = {}
+    boundary_edges: dict[tuple[str, str], list[str]] = defaultdict(list)
+    unresolved_sites: list[_UnresolvedSite] = []
+    collapsed_by_caller: dict[str, list[str]] = defaultdict(list)
+
+    for caller in visible_symbols:
+        body = bodies.get(caller)
+        if not body:
+            continue
+
+        seen_edges: dict[tuple[str, str], _CallEdge] = {}
+        call_sequence = 0
+
+        for site in body.get("calls", []):
+            action = site.get("action")
+            location = site.get("source", "")
+            callee = site.get("callee", "")
+            target = site.get("target")
+
+            if action in {"expand", "reference", "truncated", "leaf"} and target:
+                call_sequence = _record_direct_call(
+                    caller=caller,
+                    target=target,
+                    location=location,
+                    reason=site.get("reason", ""),
+                    visible_set=visible_set,
+                    collapsed_set=collapsed_set,
+                    depths=depths,
+                    seen_edges=seen_edges,
+                    edges_by_caller=edges_by_caller,
+                    collapsed_by_caller=collapsed_by_caller,
+                    call_sequence=call_sequence,
+                )
+            elif action == "dispatch":
+                call_sequence = _record_dispatch_site(
+                    caller=caller,
+                    site=site,
+                    visible_set=visible_set,
+                    collapsed_set=collapsed_set,
+                    seen_edges=seen_edges,
+                    edges_by_caller=edges_by_caller,
+                    dispatch_hubs=dispatch_hubs,
+                    unresolved_sites=unresolved_sites,
+                    collapsed_by_caller=collapsed_by_caller,
+                    call_sequence=call_sequence,
+                )
+            elif action == "boundary":
+                _record_boundary_site(
+                    caller=caller,
+                    site=site,
+                    definitions=definitions,
+                    display_names=display_names,
+                    boundary_clusters=boundary_clusters,
+                    boundary_edges=boundary_edges,
+                )
+            elif action == "unresolved":
+                unresolved_sites.append(
+                    _UnresolvedSite(
+                        caller=caller,
+                        location=location,
+                        callee=callee,
+                        reason=site.get("reason", "unresolved"),
+                        candidates=list(site.get("candidates", [])),
+                    )
+                )
+
+    return _GraphView(
+        edges_by_caller=edges_by_caller,
+        dispatch_hubs=dispatch_hubs,
+        boundary_clusters=boundary_clusters,
+        boundary_edges=boundary_edges,
+        unresolved_sites=unresolved_sites,
+        collapsed_by_caller=collapsed_by_caller,
+    )
+
+
+def _record_direct_call(
+    *,
+    caller: str,
+    target: str,
+    location: str,
+    reason: str,
+    visible_set: set[str],
+    collapsed_set: set[str],
+    depths: dict[str, int],
+    seen_edges: dict[tuple[str, str], _CallEdge],
+    edges_by_caller: dict[str, list[_CallEdge]],
+    collapsed_by_caller: dict[str, list[str]],
+    call_sequence: int,
+) -> int:
+    if target not in visible_set:
+        if target in collapsed_set and target not in collapsed_by_caller[caller]:
+            collapsed_by_caller[caller].append(target)
+        return call_sequence
+
+    is_back_edge = reason == "cycle" and depths.get(target, 0) <= depths.get(caller, 0)
+    edge_kind = "cycle" if is_back_edge else "call"
+    edge_key = (target, "direct")
+
+    if edge_key in seen_edges:
+        existing = seen_edges[edge_key]
+        existing.count += 1
+        existing.locations.append(location)
+        if is_back_edge:
+            existing.kind = "cycle"
+        return call_sequence
+
+    next_sequence = call_sequence + 1
+    edge = _CallEdge(caller, target, edge_kind, next_sequence, 1, [location])
+    seen_edges[edge_key] = edge
+    edges_by_caller[caller].append(edge)
+    return next_sequence
+
+
+def _record_dispatch_site(
+    *,
+    caller: str,
+    site: dict[str, Any],
+    visible_set: set[str],
+    collapsed_set: set[str],
+    seen_edges: dict[tuple[str, str], _CallEdge],
+    edges_by_caller: dict[str, list[_CallEdge]],
+    dispatch_hubs: list[_DispatchHub],
+    unresolved_sites: list[_UnresolvedSite],
+    collapsed_by_caller: dict[str, list[str]],
+    call_sequence: int,
+) -> int:
+    location = site.get("source", "")
+    callee = site.get("callee", "")
+    dispatch = site.get("dispatch") or {}
+    all_candidates = dispatch.get("candidates", [])
+    unexpanded = dispatch.get("unexpanded") or {}
+
+    for candidate in all_candidates:
+        if candidate in collapsed_set and candidate not in collapsed_by_caller[caller]:
+            collapsed_by_caller[caller].append(candidate)
+
+    if not all_candidates:
+        dispatch_kind = dispatch.get("kind", "dynamic")
+        unresolved_sites.append(
+            _UnresolvedSite(
+                caller=caller,
+                location=location,
+                callee=callee,
+                reason=f"dispatch ({dispatch_kind}, no candidates)",
             )
-            resolved[name] = candidate
-    # Final fallback if even file_stem collides
-    seen_counts: dict[str, int] = defaultdict(int)
-    for label in resolved.values():
-        seen_counts[label] += 1
-    for name, label in list(resolved.items()):
-        if seen_counts[label] > 1:
-            resolved[name] = name
-    return resolved
+        )
+        return call_sequence
+
+    visible_candidates = [symbol for symbol in all_candidates if symbol in visible_set]
+    next_sequence = call_sequence + 1
+
+    if len(visible_candidates) == 1 and not unexpanded:
+        only_candidate = visible_candidates[0]
+        edge_key = (only_candidate, "dispatch")
+        if edge_key in seen_edges:
+            seen_edges[edge_key].count += 1
+            seen_edges[edge_key].locations.append(location)
+            return call_sequence
+
+        edge = _CallEdge(
+            caller,
+            only_candidate,
+            "dispatch",
+            next_sequence,
+            1,
+            [location],
+            label=callee,
+        )
+        seen_edges[edge_key] = edge
+        edges_by_caller[caller].append(edge)
+        return next_sequence
+
+    dispatch_hubs.append(
+        _DispatchHub(
+            caller=caller,
+            order=next_sequence,
+            location=location,
+            callee=callee,
+            candidates=visible_candidates,
+            unexpanded=unexpanded,
+        )
+    )
+    return next_sequence
+
+
+def _record_boundary_site(
+    *,
+    caller: str,
+    site: dict[str, Any],
+    definitions: dict[str, dict[str, Any]],
+    display_names: dict[str, str],
+    boundary_clusters: dict[str, _BoundaryCluster],
+    boundary_edges: dict[tuple[str, str], list[str]],
+) -> None:
+    cluster_name = _resolve_boundary_cluster(site, definitions)
+    cluster = boundary_clusters.get(cluster_name)
+    if cluster is None:
+        cluster = _BoundaryCluster(
+            name=cluster_name,
+            reason=site.get("reason", "boundary"),
+        )
+        boundary_clusters[cluster_name] = cluster
+
+    cluster.call_count += 1
+    target = site.get("target")
+    callee = site.get("callee", "")
+    callee_label = (
+        display_names[target] if target and target in display_names else callee or str(target)
+    )
+    if callee_label not in cluster.callees:
+        cluster.callees.append(callee_label)
+
+    boundary_edges[(caller, cluster_name)].append(site.get("source", ""))
+
+
+def _format_edge_label(edge: _CallEdge, *, include_order: bool) -> str:
+    label = str(edge.order) if include_order else ""
+
+    tag = ""
+    if edge.kind == "dispatch" and edge.label:
+        tag = _truncate_label(edge.label, 24)
+    elif edge.kind == "cycle":
+        tag = "cycle"
+
+    if tag:
+        label = f"{label}: {tag}" if label else tag
+
+    if edge.count > 1:
+        count_suffix = f"×{edge.count}"
+        label = f"{label} ({count_suffix})" if label else count_suffix
+
+    return label
+
+
+def _render_mermaid_diagram(
+    *,
+    visible_symbols: list[str],
+    visible_boundaries: list[str],
+    root_set: set[str],
+    truncated_targets: set[str],
+    definitions: dict[str, dict[str, Any]],
+    display_names: dict[str, str],
+    graph_view: _GraphView,
+) -> list[str]:
+    node_ids = {symbol: f"n{index}" for index, symbol in enumerate(visible_symbols, 1)}
+    boundary_ids = {name: f"b{index}" for index, name in enumerate(visible_boundaries, 1)}
+    visible_boundary_set = set(visible_boundaries)
+
+    file_groups: dict[str, list[str]] = defaultdict(list)
+    for symbol in visible_symbols:
+        source_file = _extract_source_file(definitions.get(symbol, {}).get("source"))
+        file_groups[source_file].append(symbol)
+
+    lines = ["```mermaid", "flowchart TD"]
+
+    use_subgraphs = len(file_groups) > 1
+    for group_index, (file_path, members) in enumerate(file_groups.items(), 1):
+        if use_subgraphs:
+            lines.append(f'    subgraph g{group_index}["{_escape_mermaid_label(file_path)}"]')
+            indent = "        "
+        else:
+            indent = "    "
+
+        for symbol in members:
+            declaration = _format_node_declaration(
+                symbol=symbol,
+                node_id=node_ids[symbol],
+                display_name=display_names[symbol],
+                is_root=(symbol in root_set),
+                is_truncated=(symbol in truncated_targets),
+                collapsed_count=len(graph_view.collapsed_by_caller.get(symbol, [])),
+            )
+            lines.append(f"{indent}{declaration}")
+
+        if use_subgraphs:
+            lines.append("    end")
+
+    for cluster_name in visible_boundaries:
+        boundary_id = boundary_ids[cluster_name]
+        cluster = graph_view.boundary_clusters[cluster_name]
+        unit = "call" if cluster.call_count == 1 else "calls"
+        if len(cluster.callees) == 1:
+            label = _truncate_label(f"{cluster.callees[0]}() [{Path(cluster_name).name}]")
+        else:
+            label = _truncate_label(f"{cluster_name} ({cluster.call_count} {unit})")
+        lines.append(f'    {boundary_id}[["{_escape_mermaid_label(label)}"]]:::boundary')
+
+    outgoing_counts = {
+        caller: len(graph_view.edges_by_caller.get(caller, []))
+        + sum(1 for hub in graph_view.dispatch_hubs if hub.caller == caller)
+        for caller in visible_symbols
+    }
+
+    for caller in visible_symbols:
+        include_order = caller in root_set or outgoing_counts[caller] > 1
+        source_node = node_ids[caller]
+
+        for edge in graph_view.edges_by_caller.get(caller, []):
+            target_node = node_ids[edge.target]
+            edge_label = _format_edge_label(edge, include_order=include_order)
+            arrow = "-.->" if edge.kind == "dispatch" else "-->"
+            if edge_label:
+                escaped = _escape_mermaid_label(edge_label)
+                lines.append(f'    {source_node} {arrow}|"{escaped}"| {target_node}')
+            else:
+                lines.append(f"    {source_node} {arrow} {target_node}")
+
+    for hub_index, hub in enumerate(graph_view.dispatch_hubs, 1):
+        hub_id = f"d{hub_index}"
+        source_node = node_ids[hub.caller]
+        hub_label = _truncate_label(hub.callee, 32)
+        if hub.unexpanded:
+            hub_label = _truncate_label(f"{hub.callee} (+{len(hub.unexpanded)} unexpanded)", 38)
+
+        lines.append(f'    {hub_id}{{{{"{_escape_mermaid_label(hub_label)}"}}}}:::dispatch')
+        if hub.caller in root_set or outgoing_counts.get(hub.caller, 0) > 1:
+            lines.append(f'    {source_node} -->|"{hub.order}"| {hub_id}')
+        else:
+            lines.append(f"    {source_node} --> {hub_id}")
+
+        for candidate in hub.candidates:
+            lines.append(f"    {hub_id} -.-> {node_ids[candidate]}")
+
+    for (caller, cluster_name), locations in graph_view.boundary_edges.items():
+        if cluster_name not in visible_boundary_set:
+            continue
+        source_node = node_ids[caller]
+        target_node = boundary_ids[cluster_name]
+        if len(locations) > 1:
+            lines.append(f'    {source_node} -.->|"×{len(locations)}"| {target_node}')
+        else:
+            lines.append(f"    {source_node} -.-> {target_node}")
+
+    lines.extend(
+        [
+            "    classDef root stroke-width:3px",
+            "    classDef truncated stroke-dasharray: 5 5",
+            "    classDef boundary stroke-dasharray: 3 3",
+            "    classDef dispatch stroke-dasharray: 4 2",
+            "```",
+        ]
+    )
+    return lines
+
+
+def _format_node_declaration(
+    *,
+    symbol: str,
+    node_id: str,
+    display_name: str,
+    is_root: bool,
+    is_truncated: bool,
+    collapsed_count: int,
+) -> str:
+    suffix = ""
+    if is_truncated:
+        suffix = " [zoom]"
+    elif collapsed_count:
+        suffix = f" [+{collapsed_count}]"
+
+    escaped_label = _escape_mermaid_label(_truncate_label(f"{display_name}(){suffix}"))
+    if is_root:
+        return f'{node_id}(["{escaped_label}"]):::root'
+    if is_truncated:
+        return f'{node_id}["{escaped_label}"]:::truncated'
+    return f'{node_id}["{escaped_label}"]'
+
+
+def _render_reading_table(
+    *,
+    visible_symbols: list[str],
+    entrypoints: list[dict[str, Any]],
+    root_set: set[str],
+    definitions: dict[str, dict[str, Any]],
+    bodies: dict[str, dict[str, Any]],
+    truncated_targets: set[str],
+    conditional_set: set[str],
+    incoming_calls: dict[str, list[_IncomingCall]],
+    collapsed_by_caller: dict[str, list[str]],
+    display_names: dict[str, str],
+) -> list[str]:
+    root_reasons = {entry["name"]: entry.get("reason", "entrypoint") for entry in entrypoints}
+
+    lines = [
+        "## Where to Read",
+        "",
+        "| Order | Symbol | Definition | Called From | Role / Next Step |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+
+    for index, symbol in enumerate(visible_symbols):
+        definition = definitions.get(symbol, {})
+        source = definition.get("source", "external")
+        loc_suffix = f" ({definition['lines']} LOC)" if definition.get("lines") else ""
+        definition_cell = f"`{source}`{loc_suffix}"
+
+        if symbol in root_set:
+            called_from_cell = f"*{root_reasons.get(symbol, 'entrypoint')}*"
+        else:
+            called_from_cell = _format_incoming_call_cell(
+                incoming_calls.get(symbol, []), display_names
+            )
+
+        role_cell = _describe_symbol_role(
+            symbol,
+            bodies=bodies,
+            root_set=root_set,
+            truncated_targets=truncated_targets,
+            conditional_set=conditional_set,
+            collapsed_children=collapsed_by_caller.get(symbol, []),
+            display_name=display_names[symbol],
+        )
+        lines.append(
+            f"| {index} | `{display_names[symbol]}()` | {definition_cell} "
+            f"| {called_from_cell} | {role_cell} |"
+        )
+
+    return lines
+
+
+def _format_incoming_call_cell(
+    calls: list[_IncomingCall], display_names: dict[str, str]
+) -> str:
+    formatted: list[str] = []
+    for call in calls[:3]:
+        short_location = _format_short_location(call.location)
+        entry = f"`{short_location}`"
+        if call.via:
+            entry += f" *(via `{call.via}`)*"
+        elif call.caller in display_names:
+            entry += f" (`{display_names[call.caller]}`)"
+        if entry not in formatted:
+            formatted.append(entry)
+
+    if len(calls) > 3:
+        formatted.append(f"+{len(calls) - 3} more")
+
+    return ", ".join(formatted) or "—"
+
+
+def _describe_symbol_role(
+    symbol: str,
+    *,
+    bodies: dict[str, dict[str, Any]],
+    root_set: set[str],
+    truncated_targets: set[str],
+    conditional_set: set[str],
+    collapsed_children: list[str],
+    display_name: str,
+) -> str:
+    if symbol in truncated_targets:
+        return f"truncated — zoom with `--entrypoint {display_name}`"
+
+    body = bodies.get(symbol)
+    if body is None:
+        return "leaf (no body)"
+
+    calls = body.get("calls", [])
+    internal_count = sum(
+        1 for site in calls if site.get("action") in {"expand", "reference", "truncated"}
+    )
+    dispatch_count = sum(1 for site in calls if site.get("action") == "dispatch")
+    boundary_count = sum(1 for site in calls if site.get("action") == "boundary")
+
+    if symbol in root_set:
+        role = "entrypoint"
+    elif symbol in conditional_set:
+        role = "dispatch candidate"
+    elif internal_count or dispatch_count:
+        role = "spine"
+    else:
+        role = "leaf"
+
+    details: list[str] = []
+    if internal_count:
+        details.append(f"{internal_count} internal")
+    if dispatch_count:
+        details.append(f"{dispatch_count} dispatch")
+    if boundary_count:
+        details.append(f"{boundary_count} boundary")
+    if collapsed_children:
+        details.append(f"+{len(collapsed_children)} collapsed")
+
+    return f"{role} ({', '.join(details)})" if details else role
+
+
+def _render_boundaries_and_collapsed(
+    *,
+    ranked_boundaries: list[tuple[str, _BoundaryCluster]],
+    visible_boundary_set: set[str],
+    collapsed_symbols: list[str],
+    definitions: dict[str, dict[str, Any]],
+    display_names: dict[str, str],
+) -> list[str]:
+    if not ranked_boundaries and not collapsed_symbols:
+        return []
+
+    lines = ["", "## Boundaries & Collapsed", ""]
+
+    for cluster_name, cluster in ranked_boundaries:
+        sample = ", ".join(f"`{callee}`" for callee in cluster.callees[:MAX_BOUNDARY_SAMPLE])
+        if len(cluster.callees) > MAX_BOUNDARY_SAMPLE:
+            sample += f", +{len(cluster.callees) - MAX_BOUNDARY_SAMPLE} more"
+
+        visibility_note = (
+            "" if cluster_name in visible_boundary_set else " *(omitted from graph)*"
+        )
+        unit = "call" if cluster.call_count == 1 else "calls"
+        lines.append(
+            f"- **Boundary `{cluster_name}`** ({cluster.call_count} {unit}, {cluster.reason}): "
+            f"{sample}{visibility_note}"
+        )
+
+    if collapsed_symbols:
+        formatted_items: list[str] = []
+        for symbol in collapsed_symbols[:MAX_COLLAPSED_LIST]:
+            definition = definitions.get(symbol, {})
+            source = definition.get("source", "")
+            loc_suffix = f" ({definition['lines']} LOC)" if definition.get("lines") else ""
+            formatted_items.append(f"`{display_names[symbol]}()` at `{source}`{loc_suffix}")
+
+        overflow = (
+            f", +{len(collapsed_symbols) - MAX_COLLAPSED_LIST} more"
+            if len(collapsed_symbols) > MAX_COLLAPSED_LIST
+            else ""
+        )
+        lines.append(
+            f"- **Collapsed ({len(collapsed_symbols)} lower-priority nodes; "
+            f"pass `--all` to show):** " + ", ".join(formatted_items) + overflow
+        )
+
+    return lines
+
+
+def _render_unresolved_and_diagnostics(
+    unresolved_sites: list[_UnresolvedSite], diagnostics: list[str]
+) -> list[str]:
+    if not unresolved_sites and not diagnostics:
+        return []
+
+    grouped: dict[tuple[str, str, str], tuple[_UnresolvedSite, int]] = {}
+    for site in unresolved_sites:
+        key = (site.caller, site.callee, site.reason)
+        if key in grouped:
+            first_site, count = grouped[key]
+            grouped[key] = (first_site, count + 1)
+        else:
+            grouped[key] = (site, 1)
+
+    grouped_entries = list(grouped.values())
+    lines = ["", "## Unresolved & Diagnostics", ""]
+
+    for site, count in grouped_entries[:MAX_UNRESOLVED_LIST]:
+        candidate_note = ""
+        if site.candidates:
+            preview = ", ".join(f"`{candidate}`" for candidate in site.candidates[:4])
+            candidate_note = f" — candidates: {preview}"
+
+        count_note = f", ×{count}" if count > 1 else ""
+        lines.append(
+            f"- `{site.location}`: `{site.callee}` ({site.reason}{count_note}){candidate_note}"
+        )
+
+    if len(grouped_entries) > MAX_UNRESOLVED_LIST:
+        remaining = len(grouped_entries) - MAX_UNRESOLVED_LIST
+        lines.append(f"- *+{remaining} more distinct unresolved sites*")
+
+    for diagnostic in diagnostics[:MAX_DIAGNOSTICS_LIST]:
+        lines.append(f"- Diagnostic: `{diagnostic}`")
+
+    if len(diagnostics) > MAX_DIAGNOSTICS_LIST:
+        lines.append(f"- *+{len(diagnostics) - MAX_DIAGNOSTICS_LIST} more diagnostics*")
+
+    return lines
+
+
+def _render_coverage_footer(coverage: dict[str, Any]) -> list[str]:
+    if not coverage:
+        return []
+
+    by_action = coverage.get("by_action", {})
+    action_parts = [f"{count} {action}" for action, count in by_action.items() if count]
+    summary = ", ".join(action_parts) if action_parts else "no calls"
+
+    extra_notes: list[str] = []
+    if coverage.get("dispatch_without_candidates"):
+        extra_notes.append(
+            f"{coverage['dispatch_without_candidates']} dispatch without candidates"
+        )
+    if coverage.get("unexpanded_dispatch_targets"):
+        extra_notes.append(
+            f"{coverage['unexpanded_dispatch_targets']} unexpanded dispatch targets"
+        )
+    extra_suffix = f" · {', '.join(extra_notes)}" if extra_notes else ""
+
+    return [
+        "",
+        (
+            f"Coverage: {coverage.get('call_sites', 0)} call sites across "
+            f"{coverage.get('expanded_definitions', 0)} bodies ({summary}){extra_suffix}."
+        ),
+    ]
 
 
 def render_callgraph(
@@ -241,446 +931,88 @@ def render_callgraph(
     bodies = plan_result.get("bodies", {})
     boundaries = plan_result.get("boundaries", {})
     conditional_set = set(plan_result.get("conditional_expansions", []))
-    coverage = plan_result.get("coverage", {})
-    diagnostics = plan_result.get("diagnostics", [])
 
-    depths, order, callers_of = _compute_depths_and_order(roots, bodies)
-    visible, collapsed = _select_visible_symbols(
+    depths, reading_order, incoming_calls = _compute_traversal_metrics(roots, bodies)
+    visible_symbols, collapsed_symbols = _select_visible_symbols(
         roots,
         definitions,
         bodies,
         boundaries,
         depths,
-        order,
-        callers_of,
+        reading_order,
+        incoming_calls,
         max_nodes=max_nodes,
         show_all=show_all,
     )
-    visible_set = set(visible)
+
     root_set = set(roots)
-    collapsed_set = set(collapsed)
-    labels = _display_names(visible + collapsed, definitions)
+    display_names = _build_display_names(visible_symbols + collapsed_symbols, definitions)
+    truncated_targets = _find_truncated_targets(bodies)
+    graph_view = _collect_graph_view(
+        visible_symbols=visible_symbols,
+        collapsed_set=set(collapsed_symbols),
+        definitions=definitions,
+        bodies=bodies,
+        depths=depths,
+        display_names=display_names,
+    )
 
-    truncated_targets = {
-        site["target"]
-        for body in bodies.values()
-        for site in body.get("calls", [])
-        if site.get("action") == "truncated" and site.get("target")
-    }
-
-    # Collect visible edges, dispatch hubs, external boundary clusters, and unresolved sites.
-    edges_by_caller: dict[str, list[_EdgeRecord]] = defaultdict(list)
-    dispatch_hubs: list[tuple[str, int, str, str, list[str], dict[str, str]]] = []
-    boundary_clusters: dict[str, dict[str, Any]] = {}
-    boundary_edges: dict[tuple[str, str], list[str]] = defaultdict(list)
-    unresolved_sites: list[dict[str, Any]] = []
-    collapsed_by_caller: dict[str, list[str]] = defaultdict(list)
-
-    for caller in visible:
-        body = bodies.get(caller)
-        if not body:
-            continue
-        seen_edge: dict[tuple[str, str], _EdgeRecord] = {}
-        call_seq = 0
-        for site in body.get("calls", []):
-            action = site.get("action")
-            source = site.get("source", "")
-            callee = site.get("callee", "")
-            target = site.get("target")
-
-            if action in {"expand", "reference", "truncated", "leaf"} and target:
-                if target in visible_set:
-                    is_back_edge = site.get("reason") == "cycle" and depths.get(
-                        target, 0
-                    ) <= depths.get(caller, 0)
-                    kind = "cycle" if is_back_edge else "call"
-                    key = (target, "direct")
-                    if key in seen_edge:
-                        seen_edge[key].count += 1
-                        seen_edge[key].sources.append(source)
-                        if is_back_edge:
-                            seen_edge[key].kind = "cycle"
-                    else:
-                        call_seq += 1
-                        rec = _EdgeRecord(caller, target, kind, call_seq, 1, [source])
-                        seen_edge[key] = rec
-                        edges_by_caller[caller].append(rec)
-                elif target in collapsed_set:
-                    if target not in collapsed_by_caller[caller]:
-                        collapsed_by_caller[caller].append(target)
-                continue
-
-            if action == "dispatch":
-                dispatch = site.get("dispatch") or {}
-                raw_candidates = dispatch.get("candidates", [])
-                candidates = [c for c in raw_candidates if c in visible_set]
-                for collapsed_cand in raw_candidates:
-                    if (
-                        collapsed_cand in collapsed_set
-                        and collapsed_cand not in collapsed_by_caller[caller]
-                    ):
-                        collapsed_by_caller[caller].append(collapsed_cand)
-                unexpanded = dispatch.get("unexpanded") or {}
-                if not raw_candidates:
-                    unresolved_sites.append(
-                        {
-                            "caller": caller,
-                            "source": source,
-                            "callee": callee,
-                            "reason": f"dispatch ({dispatch.get('kind', 'dynamic')}, no candidates)",
-                        }
-                    )
-                    continue
-                call_seq += 1
-                if len(candidates) == 1 and not unexpanded:
-                    cand = candidates[0]
-                    key = (cand, "dispatch")
-                    if key in seen_edge:
-                        seen_edge[key].count += 1
-                        seen_edge[key].sources.append(source)
-                    else:
-                        rec = _EdgeRecord(
-                            caller, cand, "dispatch", call_seq, 1, [source], label=callee
-                        )
-                        seen_edge[key] = rec
-                        edges_by_caller[caller].append(rec)
-                else:
-                    dispatch_hubs.append(
-                        (caller, call_seq, source, callee, candidates, unexpanded)
-                    )
-                continue
-
-            if action == "boundary":
-                cluster = _boundary_cluster(site, definitions)
-                info = boundary_clusters.setdefault(
-                    cluster,
-                    {"callees": [], "calls": 0, "reason": site.get("reason", "boundary")},
-                )
-                info["calls"] += 1
-                display_callee = (
-                    labels[target] if target and target in labels else callee or str(target)
-                )
-                if display_callee not in info["callees"]:
-                    info["callees"].append(display_callee)
-                boundary_edges[(caller, cluster)].append(source)
-                continue
-
-            if action == "unresolved":
-                unresolved_sites.append(
-                    {
-                        "caller": caller,
-                        "source": source,
-                        "callee": callee,
-                        "reason": site.get("reason", "unresolved"),
-                        "candidates": site.get("candidates", []),
-                    }
-                )
-
-    # Cap boundary nodes in the Mermaid diagram to keep it scannable.
-    max_boundaries = max(4, max_nodes // 4) if not show_all else len(boundary_clusters)
     ranked_boundaries = sorted(
-        boundary_clusters.items(), key=lambda item: (-item[1]["calls"], item[0])
+        graph_view.boundary_clusters.items(),
+        key=lambda pair: (-pair[1].call_count, pair[0]),
     )
+    max_boundaries = max(4, max_nodes // 4) if not show_all else len(ranked_boundaries)
     visible_boundaries = [name for name, _ in ranked_boundaries[:max_boundaries]]
-    visible_boundary_set = set(visible_boundaries)
 
-    # Assign stable Mermaid node IDs.
-    node_ids = {name: f"n{index}" for index, name in enumerate(visible, 1)}
-    boundary_ids = {name: f"b{index}" for index, name in enumerate(visible_boundaries, 1)}
-
-    # Group visible symbols by file for Mermaid subgraphs.
-    file_groups: dict[str, list[str]] = defaultdict(list)
-    for name in visible:
-        file_groups[_source_file(definitions.get(name, {}).get("source"))].append(name)
-
-    def node_decl(name: str) -> str:
-        nid = node_ids[name]
-        display = labels[name]
-        suffix = ""
-        if name in truncated_targets:
-            suffix = " [zoom]"
-        elif collapsed_by_caller.get(name):
-            suffix = f" [+{len(collapsed_by_caller[name])}]"
-        text = _quote(_truncate(f"{display}(){suffix}"))
-        if name in root_set:
-            return f'{nid}(["{text}"]):::root'
-        if name in truncated_targets:
-            return f'{nid}["{text}"]:::truncated'
-        return f'{nid}["{text}"]'
-
-    mermaid_lines = ["```mermaid", "flowchart TD"]
-    use_subgraphs = len(file_groups) > 1
-    for group_idx, (file_path, members) in enumerate(file_groups.items(), 1):
-        if use_subgraphs:
-            mermaid_lines.append(f'    subgraph g{group_idx}["{_quote(file_path)}"]')
-            indent = "        "
-        else:
-            indent = "    "
-        for name in members:
-            mermaid_lines.append(f"{indent}{node_decl(name)}")
-        if use_subgraphs:
-            mermaid_lines.append("    end")
-
-    for cluster in visible_boundaries:
-        bid = boundary_ids[cluster]
-        info = boundary_clusters[cluster]
-        unit = "call" if info["calls"] == 1 else "calls"
-        if len(info["callees"]) == 1:
-            text = _truncate(f"{info['callees'][0]}() [{Path(cluster).name}]")
-        else:
-            text = _truncate(f"{cluster} ({info['calls']} {unit})")
-        mermaid_lines.append(f'    {bid}[["{_quote(text)}"]]:::boundary')
-
-    # Emit edges.
-    for caller in visible:
-        caller_edges = edges_by_caller.get(caller, [])
-        caller_hubs = [hub for hub in dispatch_hubs if hub[0] == caller]
-        total_out = len(caller_edges) + len(caller_hubs)
-        number_edges = caller in root_set or total_out > 1
-        src = node_ids[caller]
-        for rec in caller_edges:
-            dst = node_ids[rec.target]
-            edge_label = str(rec.order) if number_edges else ""
-            tag = ""
-            if rec.kind == "dispatch" and rec.label:
-                tag = _truncate(rec.label, 24)
-            elif rec.kind == "cycle":
-                tag = "cycle"
-            if tag:
-                edge_label = f"{edge_label}: {tag}" if edge_label else tag
-            if rec.count > 1:
-                suffix = f"×{rec.count}"
-                edge_label = f"{edge_label} ({suffix})" if edge_label else suffix
-            arrow = "-.->" if rec.kind == "dispatch" else "-->"
-            if edge_label:
-                mermaid_lines.append(f'    {src} {arrow}|"{_quote(edge_label)}"| {dst}')
-            else:
-                mermaid_lines.append(f"    {src} {arrow} {dst}")
-
-    caller_out_counts = {
-        caller: len(edges_by_caller.get(caller, []))
-        + sum(1 for hub in dispatch_hubs if hub[0] == caller)
-        for caller in visible
-    }
-    for hub_idx, (caller, seq, _source, callee, candidates, unexpanded) in enumerate(
-        dispatch_hubs, 1
-    ):
-        hid = f"d{hub_idx}"
-        src = node_ids[caller]
-        hub_text = _truncate(callee, 32)
-        if unexpanded:
-            hub_text = _truncate(f"{callee} (+{len(unexpanded)} unexpanded)", 38)
-        mermaid_lines.append(f'    {hid}{{{{"{_quote(hub_text)}"}}}}:::dispatch')
-        if caller in root_set or caller_out_counts.get(caller, 0) > 1:
-            mermaid_lines.append(f'    {src} -->|"{seq}"| {hid}')
-        else:
-            mermaid_lines.append(f"    {src} --> {hid}")
-        for cand in candidates:
-            mermaid_lines.append(f"    {hid} -.-> {node_ids[cand]}")
-
-    for (caller, cluster), sources in boundary_edges.items():
-        if cluster not in visible_boundary_set:
-            continue
-        src = node_ids[caller]
-        dst = boundary_ids[cluster]
-        if len(sources) > 1:
-            mermaid_lines.append(f'    {src} -.->|"×{len(sources)}"| {dst}')
-        else:
-            mermaid_lines.append(f"    {src} -.-> {dst}")
-
-    mermaid_lines.extend(
-        [
-            "    classDef root stroke-width:3px",
-            "    classDef truncated stroke-dasharray: 5 5",
-            "    classDef boundary stroke-dasharray: 3 3",
-            "    classDef dispatch stroke-dasharray: 4 2",
-            "```",
-        ]
+    title = (
+        ", ".join(f"`{display_names[root]}`" for root in roots) if roots else "Entrypoint Map"
     )
-
-    # Assemble header + Mermaid + Guided Reading Index + Boundaries/Unresolved + Coverage.
-    title = ", ".join(f"`{labels[r]}`" for r in roots) if roots else "Entrypoint Map"
     language = plan_result.get("language") or "unknown"
     mode = plan_result.get("mode", "entrypoint")
-    depth_val = plan_result.get("depth")
-    depth_text = "unbounded" if depth_val is None else str(depth_val)
+    depth_value = plan_result.get("depth")
+    depth_text = "unbounded" if depth_value is None else str(depth_value)
 
-    out = [
+    sections = [
         f"# Entrypoint Map: {title}",
         "",
         (
             f"Language: `{language}` · Mode: `{mode}` · Depth: `{depth_text}` · "
-            f"Visible nodes: `{len(visible)}/{len(visible) + len(collapsed)}`"
+            f"Visible nodes: `{len(visible_symbols)}/{len(visible_symbols) + len(collapsed_symbols)}`"
         ),
         "",
-        *mermaid_lines,
-        "",
-        "## Where to Read",
-        "",
-        "| Order | Symbol | Definition | Called From | Role / Next Step |",
-        "| --- | --- | --- | --- | --- |",
-    ]
-
-    for idx, name in enumerate(visible):
-        defn = definitions.get(name, {})
-        def_source = defn.get("source", "external")
-        loc = f" ({defn['lines']} LOC)" if defn.get("lines") else ""
-        def_cell = f"`{def_source}`{loc}"
-
-        if name in root_set:
-            reason = next(
-                (ep.get("reason", "entrypoint") for ep in entrypoints if ep["name"] == name),
-                "entrypoint",
-            )
-            called_cell = f"*{reason}*"
-        else:
-            raw_callers = callers_of.get(name, [])
-            formatted_sites: list[str] = []
-            for caller_name, call_loc, via in raw_callers[:3]:
-                short_loc = _short_source(call_loc)
-                entry_str = f"`{short_loc}`"
-                if via:
-                    entry_str += f" *(via `{via}`)*"
-                elif caller_name in labels:
-                    entry_str += f" (`{labels[caller_name]}`)"
-                if entry_str not in formatted_sites:
-                    formatted_sites.append(entry_str)
-            if len(raw_callers) > 3:
-                formatted_sites.append(f"+{len(raw_callers) - 3} more")
-            called_cell = ", ".join(formatted_sites) or "—"
-
-        role_cell = _describe_role(
-            name,
-            bodies=bodies,
+        *_render_mermaid_diagram(
+            visible_symbols=visible_symbols,
+            visible_boundaries=visible_boundaries,
             root_set=root_set,
             truncated_targets=truncated_targets,
+            definitions=definitions,
+            display_names=display_names,
+            graph_view=graph_view,
+        ),
+        "",
+        *_render_reading_table(
+            visible_symbols=visible_symbols,
+            entrypoints=entrypoints,
+            root_set=root_set,
+            definitions=definitions,
+            bodies=bodies,
+            truncated_targets=truncated_targets,
             conditional_set=conditional_set,
-            collapsed_children=collapsed_by_caller.get(name, []),
-            display_name=labels[name],
-        )
-        out.append(f"| {idx} | `{labels[name]}()` | {def_cell} | {called_cell} | {role_cell} |")
+            incoming_calls=incoming_calls,
+            collapsed_by_caller=graph_view.collapsed_by_caller,
+            display_names=display_names,
+        ),
+        *_render_boundaries_and_collapsed(
+            ranked_boundaries=ranked_boundaries,
+            visible_boundary_set=set(visible_boundaries),
+            collapsed_symbols=collapsed_symbols,
+            definitions=definitions,
+            display_names=display_names,
+        ),
+        *_render_unresolved_and_diagnostics(
+            graph_view.unresolved_sites, plan_result.get("diagnostics", [])
+        ),
+        *_render_coverage_footer(plan_result.get("coverage", {})),
+    ]
 
-    if boundary_clusters or collapsed:
-        out.extend(["", "## Boundaries & Collapsed", ""])
-        for cluster, info in ranked_boundaries:
-            sample = ", ".join(f"`{c}`" for c in info["callees"][:5])
-            if len(info["callees"]) > 5:
-                sample += f", +{len(info['callees']) - 5} more"
-            shown = "" if cluster in visible_boundary_set else " *(omitted from graph)*"
-            unit = "call" if info["calls"] == 1 else "calls"
-            out.append(
-                f"- **Boundary `{cluster}`** ({info['calls']} {unit}, {info['reason']}): "
-                f"{sample}{shown}"
-            )
-        if collapsed:
-            items = []
-            for name in collapsed[:12]:
-                src = definitions.get(name, {}).get("source", "")
-                loc = (
-                    f" ({definitions[name]['lines']} LOC)"
-                    if definitions.get(name, {}).get("lines")
-                    else ""
-                )
-                items.append(f"`{labels[name]}()` at `{src}`{loc}")
-            more = f", +{len(collapsed) - 12} more" if len(collapsed) > 12 else ""
-            out.append(
-                f"- **Collapsed ({len(collapsed)} lower-priority nodes; pass `--all` to show):** "
-                + ", ".join(items)
-                + more
-            )
-
-    if unresolved_sites or diagnostics:
-        out.extend(["", "## Unresolved & Diagnostics", ""])
-        grouped_unresolved: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for item in unresolved_sites:
-            key = (item["caller"], item["callee"], item["reason"])
-            bucket = grouped_unresolved.get(key)
-            if bucket is None:
-                grouped_unresolved[key] = {**item, "count": 1}
-            else:
-                bucket["count"] += 1
-        grouped_list = list(grouped_unresolved.values())
-        for item in grouped_list[:15]:
-            cand_note = ""
-            if item.get("candidates"):
-                cand_list = ", ".join(f"`{c}`" for c in item["candidates"][:4])
-                cand_note = f" — candidates: {cand_list}"
-            count_note = f", ×{item['count']}" if item["count"] > 1 else ""
-            out.append(
-                f"- `{item['source']}`: `{item['callee']}` ({item['reason']}{count_note}){cand_note}"
-            )
-        if len(grouped_list) > 15:
-            out.append(f"- *+{len(grouped_list) - 15} more distinct unresolved sites*")
-        for diag in diagnostics[:10]:
-            out.append(f"- Diagnostic: `{diag}`")
-        if len(diagnostics) > 10:
-            out.append(f"- *+{len(diagnostics) - 10} more diagnostics*")
-
-    if coverage:
-        by_action = coverage.get("by_action", {})
-        parts = [f"{count} {name}" for name, count in by_action.items() if count]
-        summary = ", ".join(parts) if parts else "no calls"
-        extra = []
-        if coverage.get("dispatch_without_candidates"):
-            extra.append(
-                f"{coverage['dispatch_without_candidates']} dispatch without candidates"
-            )
-        if coverage.get("unexpanded_dispatch_targets"):
-            extra.append(
-                f"{coverage['unexpanded_dispatch_targets']} unexpanded dispatch targets"
-            )
-        extra_str = f" · {', '.join(extra)}" if extra else ""
-        out.extend(
-            [
-                "",
-                (
-                    f"Coverage: {coverage.get('call_sites', 0)} call sites across "
-                    f"{coverage.get('expanded_definitions', 0)} bodies ({summary}){extra_str}."
-                ),
-            ]
-        )
-
-    return "\n".join(out)
-
-
-def _describe_role(
-    name: str,
-    *,
-    bodies: dict[str, dict[str, Any]],
-    root_set: set[str],
-    truncated_targets: set[str],
-    conditional_set: set[str],
-    collapsed_children: list[str],
-    display_name: str,
-) -> str:
-    if name in truncated_targets:
-        return f"truncated — zoom with `--entrypoint {display_name}`"
-    body = bodies.get(name)
-    if body is None:
-        return "leaf (no body)"
-    calls = body.get("calls", [])
-    internal = sum(1 for c in calls if c.get("action") in {"expand", "reference", "truncated"})
-    dispatches = sum(1 for c in calls if c.get("action") == "dispatch")
-    ext = sum(1 for c in calls if c.get("action") == "boundary")
-
-    if name in root_set:
-        tag = "entrypoint"
-    elif name in conditional_set:
-        tag = "dispatch candidate"
-    elif internal or dispatches:
-        tag = "spine"
-    else:
-        tag = "leaf"
-
-    details = []
-    if internal:
-        details.append(f"{internal} internal")
-    if dispatches:
-        details.append(f"{dispatches} dispatch")
-    if ext:
-        details.append(f"{ext} boundary")
-    if collapsed_children:
-        details.append(f"+{len(collapsed_children)} collapsed")
-    if details:
-        return f"{tag} ({', '.join(details)})"
-    return tag
+    return "\n".join(sections)
