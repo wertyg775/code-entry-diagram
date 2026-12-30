@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "entrypoint": "evaluate_alerts",
+  "functions": {
+    "evaluate_alerts": {
+      "args": ["AlertEvaluationRequest", "RuleDataReader"],
+      "returns": "AlertEvaluationResult",
+      "source": "src/core/rule_engine/rule_evaluation.py:184"
+    },
+    "_check_limit_rules": {
+      "args": ["Iterable[LimitRuleSetup]", "EquipmentVariableList"],
+      "returns": "_CheckedLimitRules",
+      "source": "src/core/rule_engine/rule_evaluation.py:287"
+    },
+    "replace": {
+      "args": ["EquipmentVariableList", "Mapping[str, LimitFunctionRef]"],
+      "returns": "EquipmentVariableList",
+      "source": "external"
+    },
+    "_load_limit_functions": {
+      "args": ["Mapping[str, RuleCheckResult]", "Mapping[str, float]"],
+      "returns": "dict[str, LimitFunction]",
+      "source": "src/core/rule_engine/rule_evaluation.py:342"
+    },
+    "EquipmentContext": {
+      "args": ["Mapping[str, Mapping[str, float]]", "Mapping[str, float]", "Mapping[str, LimitFunction]"],
+      "returns": "EquipmentContext",
+      "source": "src/core/rule_engine/eval/equipment_context.py:19"
+    },
+    "run_check": {
+      "args": ["str", "RuleType", "EquipmentVariableList", "CheckLimits | None", "bool"],
+      "returns": "RuleCheckResult",
+      "source": "src/core/rule_engine/check/checker.py:101"
+    },
+    "RuleExprInterpreter": {
+      "args": ["RuleCheckResult", "EquipmentContext"],
+      "returns": "RuleExprInterpreter",
+      "source": "src/core/rule_engine/eval/interpreter.py:168"
+    }
+  },
+  "fields": {
+    "_CheckedLimitRules": {
+      "function_refs": "Mapping[str, LimitFunctionRef]",
+      "check_results": "Mapping[str, RuleCheckResult]"
+    }
+  },
+  "sections": [
+    {
+      "kind": "entrypoint",
+      "title": "Saved limits",
+      "calls": [{"id": "limits", "fn": "_check_limit_rules"}]
+    },
+    {
+      "kind": "handoff",
+      "title": "Alert interpreter setup",
+      "calls": [
+        {
+          "id": "vars",
+          "fn": "replace",
+          "inputs": [{"from": "limits", "arg": 1, "path": ["function_refs"]}],
+          "operations": [{"op": "Transform", "detail": "Call-site types for dataclasses.replace with keyword limit_functions"}]
+        },
+        {
+          "id": "load",
+          "fn": "_load_limit_functions",
+          "inputs": [{"from": "limits", "arg": 0, "path": ["check_results"]}]
+        },
+        {
+          "id": "ctx",
+          "fn": "EquipmentContext",
+          "inputs": [{"from": "load", "arg": 2, "via": "dict implements Mapping"}]
+        },
+        {
+          "id": "check",
+          "fn": "run_check",
+          "inputs": [{"from": "vars", "arg": 2}],
+          "operations": [{"op": "Reuse", "detail": "ALERT per rule, last two arguments default"}]
+        },
+        {
+          "id": "interp",
+          "fn": "RuleExprInterpreter",
+          "inputs": [
+            {"from": "check", "arg": 0, "via": "Only passing alerts"},
+            {"from": "ctx", "arg": 1}
+          ]
+        }
+      ]
+    }
+  ]
+}
