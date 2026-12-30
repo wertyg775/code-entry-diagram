@@ -300,11 +300,21 @@ class CSourceIndex:
                     "condition"
                 )
                 condition_text = node_text(condition_node, source) or "cond"
-                if child.children and node_text(child.children[0], source) == "#ifndef":
-                    condition_text = f"!{condition_text}"
-                self._walk_top_level(
-                    child, source, relative_file, unit, (*guards, condition_text)
+                is_ifndef = bool(
+                    child.children and node_text(child.children[0], source) == "#ifndef"
                 )
+                is_header_guard = (
+                    is_ifndef
+                    and relative_file.endswith(".h")
+                    and not guards
+                    and condition_text.rstrip("_").endswith("_H")
+                )
+                if is_header_guard:
+                    next_guards = guards
+                else:
+                    label = f"!{condition_text}" if is_ifndef else condition_text
+                    next_guards = (*guards, label)
+                self._walk_top_level(child, source, relative_file, unit, next_guards)
             elif child.type == "preproc_else":
                 else_guards = (
                     (*guards[:-1], guards[-1].lstrip("!"))
