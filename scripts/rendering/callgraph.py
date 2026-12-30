@@ -1,3 +1,4 @@
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,6 +10,7 @@ MAX_BOUNDARY_SAMPLE = 5
 MAX_COLLAPSED_LIST = 12
 MAX_UNRESOLVED_LIST = 15
 MAX_DIAGNOSTICS_LIST = 10
+_LINE_DISAMBIGUATOR = re.compile(r"__L\d+$")
 
 
 @dataclass(frozen=True)
@@ -29,7 +31,7 @@ class _CallEdge:
     label: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass
 class _DispatchHub:
     caller: str
     order: int
@@ -37,6 +39,8 @@ class _DispatchHub:
     callee: str
     candidates: list[str]
     unexpanded: dict[str, str]
+    collapsed_count: int = 0
+    count: int = 1
 
 
 @dataclass
@@ -82,6 +86,28 @@ def _truncate_label(text: str, limit: int = MAX_LABEL_LENGTH) -> str:
     return text[: limit - 1] + "…"
 
 
+def _truncate_callee(callee: str, limit: int) -> str:
+    """Preserve the rightmost member name when shortening chained calls like a->b->method."""
+    if len(callee) <= limit:
+        return callee
+
+    for separator in ("->", "."):
+        if separator in callee:
+            tail = callee.rsplit(separator, 1)[-1]
+            shortened = f"…{separator}{tail}"
+            if len(shortened) <= limit:
+                return shortened
+
+    return _truncate_label(callee, limit)
+
+
+def _format_callable(display_name: str) -> str:
+    if " [" in display_name:
+        base, qualifier = display_name.split(" [", 1)
+        return f"{base}() [{qualifier}"
+    return f"{display_name}()"
+
+
 def _extract_source_file(source: str | None) -> str:
     if not source or source == "external":
         return "external"
@@ -100,9 +126,10 @@ def _format_short_location(source: str | None) -> str:
 
 def _short_symbol_name(qualified_name: str, definition: dict[str, Any] | None) -> str:
     parts = qualified_name.split(".")
+    tail = _LINE_DISAMBIGUATOR.sub("", parts[-1])
     if definition and definition.get("kind") == "method" and len(parts) >= 2:
-        return f"{parts[-2]}.{parts[-1]}"
-    return parts[-1]
+        return f"{parts[-2]}.{tail}"
+    return tail
 
 
 def _resolve_boundary_cluster(
@@ -224,6 +251,13 @@ def _select_visible_symbols(
         for candidate in (site.get("dispatch") or {}).get("candidates", [])
     }
 
+    direct_depth1 = {
+        symbol
+        for symbol in internal_symbols
+        if depths[symbol] == 1
+        and any(call.via is None for call in incoming_calls.get(symbol, ()))
+    }
+
     def selection_priority(symbol: str) -> tuple[int, int, int, int, int, int]:
         depth = depths[symbol]
         seen_index = reading_order.get(symbol, 0)
@@ -234,15 +268,20 @@ def _select_visible_symbols(
 
         if symbol in root_set:
             return (0, depth, 0, seen_index, 0, 0)
-        if depth == 1 and (is_spine or is_zoom_target):
+        if symbol in direct_depth1 and (is_spine or is_zoom_target):
             return (1, depth, 0, seen_index, 0, 0)
-        if depth == 1:
+        if symbol in direct_depth1:
             return (2, depth, 0, seen_index, -line_count, caller_count)
+        if depth == 1:
+            # Depth-1 conditional/ops-table dispatch targets rank after direct callees
+            # so a wide vtable fan-out does not crowd out the entrypoint's main spine.
+            sub_tier = 0 if is_spine else (1 if not is_zoom_target else 2)
+            return (3, depth, sub_tier, -line_count, caller_count, seen_index)
 
         # At depth >= 2, prioritize breadth-first spine/dispatch hubs before
         # substantive leaves, and larger helpers before tiny shared utilities.
         sub_tier = 0 if is_spine else (1 if not is_zoom_target else 2)
-        return (3, depth, sub_tier, -line_count, caller_count, seen_index)
+        return (4, depth, sub_tier, -line_count, caller_count, seen_index)
 
     ranked_symbols = sorted(internal_symbols, key=selection_priority)
     selected_set = set(roots)
@@ -257,12 +296,23 @@ def _select_visible_symbols(
 
 
 def _find_truncated_targets(bodies: dict[str, dict[str, Any]]) -> set[str]:
-    return {
+    truncated = {
         site["target"]
         for body in bodies.values()
         for site in body.get("calls", [])
         if site.get("action") == "truncated" and site.get("target")
     }
+
+    for body in bodies.values():
+        for site in body.get("calls", []):
+            if site.get("action") != "dispatch":
+                continue
+            unexpanded = (site.get("dispatch") or {}).get("unexpanded") or {}
+            for candidate, reason in unexpanded.items():
+                if reason == "depth limit":
+                    truncated.add(candidate)
+
+    return truncated
 
 
 def _build_display_names(
@@ -281,7 +331,13 @@ def _build_display_names(
             display_names[symbol] = short_name
             continue
 
-        file_stem = Path(_extract_source_file(definitions.get(symbol, {}).get("source"))).stem
+        definition = definitions.get(symbol, {})
+        guard = definition.get("guard")
+        if guard:
+            display_names[symbol] = f"{short_name} [{_truncate_label(guard, 22)}]"
+            continue
+
+        file_stem = Path(_extract_source_file(definition.get("source"))).stem
         if file_stem and file_stem != "external":
             display_names[symbol] = f"{file_stem}.{short_name}"
         else:
@@ -460,9 +516,15 @@ def _record_dispatch_site(
         return call_sequence
 
     visible_candidates = [symbol for symbol in all_candidates if symbol in visible_set]
-    next_sequence = call_sequence + 1
+    collapsed_candidates = [symbol for symbol in all_candidates if symbol in collapsed_set]
+    has_zoomable_unexpanded = any(reason == "depth limit" for reason in unexpanded.values())
 
-    if len(visible_candidates) == 1 and not unexpanded:
+    # Skip dangling dispatch hexagons with no visible targets unless they represent
+    # a depth-limited zoom point (collapsed/macro-only hubs are already accounted for).
+    if not visible_candidates and not has_zoomable_unexpanded:
+        return call_sequence
+
+    if len(visible_candidates) == 1 and not unexpanded and not collapsed_candidates:
         only_candidate = visible_candidates[0]
         edge_key = (only_candidate, "dispatch")
         if edge_key in seen_edges:
@@ -470,6 +532,7 @@ def _record_dispatch_site(
             seen_edges[edge_key].locations.append(location)
             return call_sequence
 
+        next_sequence = call_sequence + 1
         edge = _CallEdge(
             caller,
             only_candidate,
@@ -483,6 +546,17 @@ def _record_dispatch_site(
         edges_by_caller[caller].append(edge)
         return next_sequence
 
+    # Deduplicate repeated identical dispatch hubs inside the same caller.
+    for existing_hub in dispatch_hubs:
+        if (
+            existing_hub.caller == caller
+            and existing_hub.callee == callee
+            and existing_hub.candidates == visible_candidates
+        ):
+            existing_hub.count += 1
+            return call_sequence
+
+    next_sequence = call_sequence + 1
     dispatch_hubs.append(
         _DispatchHub(
             caller=caller,
@@ -491,6 +565,7 @@ def _record_dispatch_site(
             callee=callee,
             candidates=visible_candidates,
             unexpanded=unexpanded,
+            collapsed_count=len(collapsed_candidates),
         )
     )
     return next_sequence
@@ -621,13 +696,25 @@ def _render_mermaid_diagram(
     for hub_index, hub in enumerate(graph_view.dispatch_hubs, 1):
         hub_id = f"d{hub_index}"
         source_node = node_ids[hub.caller]
-        hub_label = _truncate_label(hub.callee, 32)
-        if hub.unexpanded:
-            hub_label = _truncate_label(f"{hub.callee} (+{len(hub.unexpanded)} unexpanded)", 38)
+        hidden_count = len(hub.unexpanded) + hub.collapsed_count
+        short_callee = _truncate_callee(hub.callee, 30)
+        if hidden_count:
+            hub_label = _truncate_label(f"{short_callee} (+{hidden_count} more)", 40)
+        else:
+            hub_label = short_callee
 
         lines.append(f'    {hub_id}{{{{"{_escape_mermaid_label(hub_label)}"}}}}:::dispatch')
-        if hub.caller in root_set or outgoing_counts.get(hub.caller, 0) > 1:
-            lines.append(f'    {source_node} -->|"{hub.order}"| {hub_id}')
+
+        include_order = hub.caller in root_set or outgoing_counts.get(hub.caller, 0) > 1
+        hub_edge_label = str(hub.order) if include_order else ""
+        if hub.count > 1:
+            suffix = f"×{hub.count}"
+            hub_edge_label = f"{hub_edge_label} ({suffix})" if hub_edge_label else suffix
+
+        if hub_edge_label:
+            lines.append(
+                f'    {source_node} -->|"{_escape_mermaid_label(hub_edge_label)}"| {hub_id}'
+            )
         else:
             lines.append(f"    {source_node} --> {hub_id}")
 
@@ -671,7 +758,9 @@ def _format_node_declaration(
     elif collapsed_count:
         suffix = f" [+{collapsed_count}]"
 
-    escaped_label = _escape_mermaid_label(_truncate_label(f"{display_name}(){suffix}"))
+    escaped_label = _escape_mermaid_label(
+        _truncate_label(f"{_format_callable(display_name)}{suffix}")
+    )
     if is_root:
         return f'{node_id}(["{escaped_label}"]):::root'
     if is_truncated:
@@ -716,6 +805,7 @@ def _render_reading_table(
 
         role_cell = _describe_symbol_role(
             symbol,
+            definition=definition,
             bodies=bodies,
             root_set=root_set,
             truncated_targets=truncated_targets,
@@ -724,7 +814,7 @@ def _render_reading_table(
             display_name=display_names[symbol],
         )
         lines.append(
-            f"| {index} | `{display_names[symbol]}()` | {definition_cell} "
+            f"| {index} | `{_format_callable(display_names[symbol])}` | {definition_cell} "
             f"| {called_from_cell} | {role_cell} |"
         )
 
@@ -754,6 +844,7 @@ def _format_incoming_call_cell(
 def _describe_symbol_role(
     symbol: str,
     *,
+    definition: dict[str, Any],
     bodies: dict[str, dict[str, Any]],
     root_set: set[str],
     truncated_targets: set[str],
@@ -761,12 +852,17 @@ def _describe_symbol_role(
     collapsed_children: list[str],
     display_name: str,
 ) -> str:
+    guard = definition.get("guard")
+    guard_note = f"#ifdef {guard}" if guard else ""
+
     if symbol in truncated_targets:
-        return f"truncated — zoom with `--entrypoint {display_name}`"
+        zoom_target = symbol if " [" in display_name else display_name
+        suffix = f" ({guard_note})" if guard_note else ""
+        return f"truncated{suffix} — zoom with `--entrypoint {zoom_target}`"
 
     body = bodies.get(symbol)
     if body is None:
-        return "leaf (no body)"
+        return f"leaf ({guard_note})" if guard_note else "leaf (no body)"
 
     calls = body.get("calls", [])
     internal_count = sum(
@@ -785,6 +881,8 @@ def _describe_symbol_role(
         role = "leaf"
 
     details: list[str] = []
+    if guard_note:
+        details.append(guard_note)
     if internal_count:
         details.append(f"{internal_count} internal")
     if dispatch_count:
@@ -830,7 +928,9 @@ def _render_boundaries_and_collapsed(
             definition = definitions.get(symbol, {})
             source = definition.get("source", "")
             loc_suffix = f" ({definition['lines']} LOC)" if definition.get("lines") else ""
-            formatted_items.append(f"`{display_names[symbol]}()` at `{source}`{loc_suffix}")
+            formatted_items.append(
+                f"`{_format_callable(display_names[symbol])}` at `{source}`{loc_suffix}"
+            )
 
         overflow = (
             f", +{len(collapsed_symbols) - MAX_COLLAPSED_LIST} more"

@@ -187,3 +187,116 @@ class CallGraphRenderTests(unittest.TestCase):
             self.assertIn("## Where to Read", proc.stdout)
             self.assertIn("demo/service.py:3", proc.stdout)
             self.assertIn("Boundary `math`", proc.stdout)
+
+    def test_deduplicates_dispatch_hubs_preserves_right_member_and_marks_unexpanded_zoom(self):
+        plan_result = {
+            "language": "c",
+            "mode": "entrypoint",
+            "depth": 1,
+            "entrypoints": [{"name": "core.entry", "reason": "explicit", "source": "core.c:1"}],
+            "expansions": ["core.entry"],
+            "conditional_expansions": [],
+            "boundaries": {},
+            "coverage": {},
+            "diagnostics": [],
+            "definitions": {
+                "core.entry": {"kind": "function", "source": "core.c:1", "lines": 20},
+                "core.direct_stage": {"kind": "function", "source": "core.c:30", "lines": 15},
+                "fair.set_next_task_fair": {
+                    "kind": "function",
+                    "source": "fair.c:10",
+                    "lines": 50,
+                },
+                "rt.set_next_task_rt": {"kind": "function", "source": "rt.c:10", "lines": 40},
+                "core.pick__L100": {
+                    "kind": "function",
+                    "source": "core.c:100",
+                    "lines": 30,
+                    "guard": "CONFIG_SCHED_CORE",
+                },
+                "core.pick__L200": {
+                    "kind": "function",
+                    "source": "core.c:200",
+                    "lines": 5,
+                    "guard": "!CONFIG_SCHED_CORE",
+                },
+            },
+            "bodies": {
+                "core.entry": {
+                    "calls": [
+                        {
+                            "source": "core.c:5",
+                            "callee": "direct_stage",
+                            "target": "core.direct_stage",
+                            "action": "expand",
+                            "reason": "internal implementation",
+                        },
+                        {
+                            "source": "core.c:8",
+                            "callee": "donor->sched_class->set_next_task",
+                            "target": None,
+                            "action": "dispatch",
+                            "reason": "ops_table",
+                            "dispatch": {
+                                "kind": "ops_table",
+                                "candidates": [
+                                    "fair.set_next_task_fair",
+                                    "rt.set_next_task_rt",
+                                ],
+                                "unexpanded": {
+                                    "fair.set_next_task_fair": "depth limit",
+                                    "rt.set_next_task_rt": "depth limit",
+                                },
+                            },
+                        },
+                        {
+                            "source": "core.c:12",
+                            "callee": "donor->sched_class->set_next_task",
+                            "target": None,
+                            "action": "dispatch",
+                            "reason": "ops_table",
+                            "dispatch": {
+                                "kind": "ops_table",
+                                "candidates": [
+                                    "fair.set_next_task_fair",
+                                    "rt.set_next_task_rt",
+                                ],
+                                "unexpanded": {
+                                    "fair.set_next_task_fair": "depth limit",
+                                    "rt.set_next_task_rt": "depth limit",
+                                },
+                            },
+                        },
+                        {
+                            "source": "core.c:15",
+                            "callee": "pick",
+                            "target": None,
+                            "action": "dispatch",
+                            "reason": "ifdef_variant",
+                            "dispatch": {
+                                "kind": "ifdef_variant",
+                                "candidates": ["core.pick__L100", "core.pick__L200"],
+                                "unexpanded": {},
+                            },
+                        },
+                    ]
+                },
+                "core.direct_stage": {"calls": []},
+                "core.pick__L100": {"calls": []},
+                "core.pick__L200": {"calls": []},
+            },
+        }
+
+        rendered = render_callgraph(plan_result, max_nodes=10)
+        # Repeated dispatch hub is merged into a single hexagon with ×2 (2 hubs total: set_next_task + pick)
+        self.assertEqual(rendered.count(":::dispatch"), 2)
+        self.assertIn("…-#62;set_next_task", rendered)
+        self.assertIn("×2", rendered)
+        # Unexpanded depth-limited dispatch targets show [zoom], not "leaf (no body)"
+        self.assertIn("set_next_task_fair() [zoom]", rendered)
+        self.assertIn("truncated — zoom with `--entrypoint set_next_task_fair`", rendered)
+        self.assertNotIn("leaf (no body)", rendered)
+        # #ifdef variants display their guard cleanly instead of __L100/__L200
+        self.assertIn("pick() [CONFIG_SCHED_CORE]", rendered)
+        self.assertIn("pick() [!CONFIG_SCHED_CORE]", rendered)
+        self.assertIn("#ifdef CONFIG_SCHED_CORE", rendered)
